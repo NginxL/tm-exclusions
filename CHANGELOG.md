@@ -4,7 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## v1.4.0
+
 ### Fixes
+
+- A `keep` rule protects existing parent directories even when their spelling differs in case on a case-insensitive volume. Dynamic matches containing tabs reach Time Machine with their complete paths.
+- `--add` preserves the last line of a configuration file without a final newline. A trailing slash on a `prune` rule preserves its directory boundary.
+- A missing default catalog stops the run and appears in the report. Status checks read the leading `tmutil` marker so a filename containing `[Excluded]` cannot change the result.
+- Image discovery counts rejected newline-containing paths in the report and exit status while continuing to process valid images.
+- Retrying an existing release without changelog notes preserves its published notes and proceeds to the Homebrew tap update.
 
 - **An unwritable configuration directory is reported, not hidden behind a success notice**: with a read-only `$HOME` (or a `~/.config` that is a file), the first-run helper printed `Created default custom config` although nothing was written, and leaked the shell's raw `No such file or directory` (untranslated). It now reports `Could not create the default custom config:` (new `MSG_CONFIG_CREATE_FAILED`, en/fr) and the run continues on the built-in catalog; `--init` exits 1 with the same message instead of a raw `mkdir` error. `write_custom_config_if_absent` returns 2 when the file could not be written. Covered by `tests/test_home_edge_cases.sh`.
 - **A newline in a directory name no longer sends a relative path to `tmutil`**: the scan reads `find` output line by line, so `$HOME/x<NL>b/node_modules` reached the classifier as `$HOME/x` and `b/node_modules`; the second line, a path relative to the current directory, was matched, checked and (outside `--dry-run`) excluded against whatever `b/node_modules` the cwd held. Dynamic discovery skips newline-containing paths before they enter the line-based classifier, which also prevents an absolute fragment from matching an unrelated directory. Covered by `tests/test_home_edge_cases.sh`.
