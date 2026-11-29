@@ -70,6 +70,11 @@ signame = os.environ.get("PTY_SIGNAL") or "TERM"
 ready_file = os.environ.get("PTY_SIGNAL_READY")
 pid, fd = pty.fork()
 if pid == 0:
+    size = os.environ.get("PTY_SIZE")
+    if size:
+        import fcntl, struct, termios
+        rows, cols = (int(v) for v in size.split("x"))
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     try:
         os.execvp(argv[0], argv)
     except OSError:
@@ -416,7 +421,7 @@ else
     : > "$TMUX_CALLS"
     rm -f "$TMUX_STDIN_BAD"
     rc=0
-    run_pty "$WORK/out-two-panes" \
+    PTY_SIZE=41x132 run_pty "$WORK/out-two-panes" \
         env HOME="$B_HOME" PATH="$STUB_TMUX_DIR:$B_BIN:$PATH" TERM=xterm \
             TM_EXCLUSIONS_DEFAULT_CONF="$CONF" TMUX_CALLS="$TMUX_CALLS" \
             bash "$TM_EXCLUSIONS" --tmux --dry-run || rc=$?
@@ -425,6 +430,8 @@ else
         test ! -s "$TMUX_STDIN_BAD"
     assert_true "left pane: new-session runs the re-exec wrapper" grep -q '^SUB=new-session' "$TMUX_CALLS"
     assert_true "right pane: split-window follows the debug log" grep -q '^SUB=split-window' "$TMUX_CALLS"
+    assert_true "the session is created at the terminal size, not tmux's 80x24 default" \
+        grep -q '^SUB=new-session ARGS=new-session -d -x 132 -y 41 ' "$TMUX_CALLS"
     # shellcheck disable=SC2016  # the \$ is a literal dollar in the recorded pane command
     assert_true "the two destinations differ: left runs the wrapper, right follows the log" \
         grep -q 'SUB=new-session ARGS=.*exec "\$TM_EXCLUSIONS_TMUX_WRAPPER"' "$TMUX_CALLS"
@@ -471,6 +478,52 @@ else
     # shellcheck disable=SC2016  # the \$ is a literal dollar in the generated wrapper
     assert_true "wrapper: an already published status is never replaced" \
         grep -q '\[ -s "\$TM_EXCLUSIONS_TMUX_RC" \] && return 0' "$WORK/wrapper.copy"
+
+    # --- Log pane style: same spacing and colours as the left pane ---
+    echo ""
+    echo "--- Log pane: styled like the left pane ---"
+    STYLED_LOG="$WORK/styled.log"
+    PLAIN_LOG="$WORK/plain.log"
+    : > "$STYLED_LOG"
+    : > "$PLAIN_LOG"
+    run_pty "$WORK/out-styled" \
+        env HOME="$B_HOME" PATH="$B_BIN:$PATH" TERM=xterm TM_EXCLUSIONS_DEFAULT_CONF="$CONF" \
+            TM_EXCLUSIONS_TMUX_CHILD=1 TM_EXCLUSIONS_DEBUG_FIFO="$STYLED_LOG" \
+            bash "$TM_EXCLUSIONS" --dry-run || true
+    assert_true "log pane: category headers keep the heading colour" \
+        grep -q "$(printf '\033')\\[1;35m══ " "$STYLED_LOG"
+    # Check an action line itself, not only the category header.
+    awk -v esc="$(printf '\033')" '
+        found { if ($0 == "") ok = 1; exit }
+        index($0, "Would exclude") { if (index($0, "  " esc "[1;36m") == 1) found = 1; else exit }
+        END { exit ok ? 0 : 1 }' "$STYLED_LOG" > /dev/null && action_ok=1 || action_ok=0
+    assert_eq 1 "$action_ok" \
+        "log pane: an action line keeps the left pane indent, colour and trailing blank line"
+    assert_true "log pane: trace tokens get the left pane colour (WOULD in cyan)" \
+        grep -q "$(printf '\033')\\[1;36mWOULD  $(printf '\033')\\[0m " "$STYLED_LOG"
+    assert_true "log pane: trace timestamps are dimmed" \
+        grep -q "^$(printf '\033')\\[2m\\[ *[0-9]*s\\]" "$STYLED_LOG"
+    assert_true "log pane: section titles keep the heading colour" \
+        grep -q "$(printf '\033')\\[1;35m  ━━ " "$STYLED_LOG"
+    WARN_CONF="$WORK/warn.conf"
+    WARN_LOG="$WORK/warn.log"
+    printf 'keep|not-an-absolute-path|invalid keep\n' > "$WARN_CONF"
+    : > "$WARN_LOG"
+    run_pty "$WORK/out-warn" \
+        env HOME="$B_HOME" PATH="$B_BIN:$PATH" TERM=xterm TM_EXCLUSIONS_DEFAULT_CONF="$WARN_CONF" \
+            TM_EXCLUSIONS_TMUX_CHILD=1 TM_EXCLUSIONS_DEBUG_FIFO="$WARN_LOG" \
+            bash "$TM_EXCLUSIONS" --dry-run || true
+    assert_true "log pane: warnings appear in yellow, like the left pane" \
+        grep -q "^$(printf '\033')\\[33m  ⚠ Invalid keep rule" "$WARN_LOG"
+    run_pty "$WORK/out-plain" \
+        env HOME="$B_HOME" PATH="$B_BIN:$PATH" TERM=xterm TM_EXCLUSIONS_DEFAULT_CONF="$CONF" \
+            TM_EXCLUSIONS_DEBUG_FIFO="$PLAIN_LOG" \
+            bash "$TM_EXCLUSIONS" --dry-run || true
+    assert_true "a debug log outside --tmux was written" test -s "$PLAIN_LOG"
+    assert_true "a debug log outside --tmux has the plain action line" \
+        grep -q '^  /.* → \[DRY-RUN\] Would exclude: 1$' "$PLAIN_LOG"
+    assert_true "a debug log outside --tmux stays plain" \
+        test "$(grep -c "$(printf '\033')" "$PLAIN_LOG" || true)" -eq 0
 
     # --- Exit status propagation: a failing child exits non-zero ---
     echo ""

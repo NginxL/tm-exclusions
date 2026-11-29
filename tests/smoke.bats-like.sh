@@ -2124,6 +2124,46 @@ sleep 2
 clear_progress >/dev/null
 grep -Eq "50%.*[1-9]s .*ry" "$3/narrow"
 SCAN_COLUMNS=80
+# The stage stays whole and the path keeps its end (the folder being measured).
+long_path="$HOME/Library/Caches/a/rather/long/folder/name/uv"
+start_activity "Mesure du dossier" "$long_path" > "$3/fit-activity"
+clear_progress >/dev/null
+grep -Fq "Mesure du dossier …" "$3/fit-activity"
+grep -Fq "folder/name/uv" "$3/fit-activity"
+# Too narrow for the stage: the end of the path is still shown.
+SCAN_COLUMNS=40
+start_activity "Mesure du dossier" "$long_path" > "$3/fit-narrow"
+clear_progress >/dev/null
+grep -Fq "…" "$3/fit-narrow"
+grep -Fq "name/uv" "$3/fit-narrow"
+# Many non-ASCII characters before the tail must not empty the line.
+SCAN_COLUMNS=80
+accents=""
+for ((i=0; i<60; i++)); do accents="${accents}é"; done
+start_activity "Mesure du dossier" "/$accents/folder/name/uv" > "$3/fit-accents"
+clear_progress >/dev/null
+grep -Fq "Mesure du dossier …" "$3/fit-accents"
+grep -Fq "folder/name/uv" "$3/fit-accents"
+# Wide characters at the end of the path: keep as many as fit, never none
+# (UTF-8 locale; the suite itself runs in C).
+for utf8 in C.UTF-8 en_US.UTF-8; do
+    LC_ALL=$utf8 bash -c "probe=é; (( \${#probe} == 1 ))" 2>/dev/null || continue
+    LC_ALL=$utf8 bash -c "set -eu; source \"\$1\"
+        fit_tail /x/東京東京東京東京 8; [[ \$FIT_TAIL = 東京東京 ]]
+        fit_tail /x/東京東京東京東京 9; [[ \$FIT_TAIL = 東京東京 ]]" _ "$1"
+    break
+done
+fit_tail "abc" 0
+[[ -z "$FIT_TAIL" ]]
+# A byte locale (C) never cuts a UTF-8 character in two.
+fit_tail "/x/東京東京" 7
+[[ "$FIT_TAIL" = "京" ]]
+SCAN_COLUMNS=40
+# A width that cannot be read (stdout is a file) keeps the last known one.
+UI_COLUMNS_AT=-1
+prepare_status
+[[ "$SCAN_COLUMNS" -eq 40 ]]
+SCAN_COLUMNS=80
 progress_step >> "$3/progress"
 grep -q "100%  2/2" "$3/progress"
 [[ "$UI_PROGRESS" -eq 0 ]]
