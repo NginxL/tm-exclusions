@@ -90,7 +90,7 @@ DEBUG_LOG_FD=0
 # log pane (a terminal). Other debug FIFOs and files stay plain.
 DEBUG_LOG_STYLED=0
 # --trace: also list every directory the scan visits on the same sink, so the
-# debug log (and the --tmux right pane) is a complete, auditable trace.
+# debug log (and the --tmux bottom pane) is a complete, auditable trace.
 TRACE=0
 # Optional two-pane tmux interface (#14), requested with --tmux. TMUX_MODE marks
 # the flag; TMUX_BIN/SOCK/SESSION name the resources the wrapper creates (so
@@ -103,7 +103,7 @@ TMUX_SESSION=""
 TMUX_CHILD_RC=0
 # PID of the attached tmux client, when one is running: cleanup stops it.
 TMUX_CLIENT_PID=""
-# PID of the supervisor that closes the session if the left pane dies without
+# PID of the supervisor that closes the session if the top pane dies without
 # reporting (a signal before the wrapper installed its traps).
 TMUX_SUP_PID=""
 
@@ -500,7 +500,7 @@ log_info() {
                 *"${MSG_REPORT_SAVED}"*|*"${MSG_REPORT_DESKTOP_COPY}"*) color="$UI_CYAN"; icon="📄" ;;
             esac
             printf '  %s%s %s%s\n\n' "$color" "$icon" "$*" "$UI_RESET"
-            # The --tmux log pane mirrors the left pane's spacing and colours.
+            # The --tmux log pane mirrors the top pane's spacing and colours.
             if [[ "${DEBUG_LOG_FD}" -eq 1 && "${DEBUG_LOG_STYLED}" -eq 1 ]]; then
                 printf '  %s%s %s%s\n\n' "$color" "$icon" "$*" "$UI_RESET" >&5 2>/dev/null || true
                 return 0
@@ -514,7 +514,7 @@ log_info() {
     fi
 }
 
-# Real-time trace for the debug sink (FD 5, the --tmux right pane). Unlike
+# Real-time trace for the debug sink (FD 5, the --tmux bottom pane). Unlike
 # log_info it never writes to stdout, so a trace line cannot disturb the
 # progress line. Each line is "[ <elapsed>s] <TOKEN> <detail>"; the tokens are
 # the saved report vocabulary (ADD, SKIP, OK, NEED, WOULD, WOULD_REMOVE,
@@ -710,7 +710,7 @@ log_error() {
     else
         printf '%s\n' "$*" >&2 || true
     fi
-    # The --tmux log pane also lists warnings and errors, styled like the left pane.
+    # The --tmux log pane also lists warnings and errors, styled like the top pane.
     if [[ "${DEBUG_LOG_FD}" -eq 1 && "${DEBUG_LOG_STYLED}" -eq 1 ]]; then
         printf '\033[33m  ⚠ %s\033[0m\n\n' "$*" >&5 2>/dev/null || true
     fi
@@ -1423,8 +1423,8 @@ tmux_cleanup() {
 
 # Optional two-pane tmux interface (#14). Launched once, from an explicit --tmux
 # flag, an interactive TTY, with tmux present, and never from the child re-exec
-# (guard TM_EXCLUSIONS_TMUX_CHILD). Left pane runs the script normally (its
-# stdout = progress/state); right pane follows the debug log (log_info → FD 5,
+# (guard TM_EXCLUSIONS_TMUX_CHILD). Top pane runs the script normally (its
+# stdout = progress/state); bottom pane follows the debug log (log_info → FD 5,
 # the existing TM_EXCLUSIONS_DEBUG_FIFO contract). Returns 0 when it launched
 # (the caller exits with TMUX_CHILD_RC) and 1 when it fell back to a normal run.
 tmux_launch() {
@@ -1572,7 +1572,7 @@ tmux_launch() {
 
     local launch_rc=0 left_pane term_size term_rows=24 term_cols=80
     # A detached session starts at 80x24 until the client attaches, and the
-    # left pane would measure half of that. Create it at the terminal's size.
+    # top pane would measure half of that. Create it at the terminal's size.
     { term_size="$(stty size <&3 2>/dev/null || true)"; } 3>&1
     case "$term_size" in
         [1-9]*' '[1-9]*)
@@ -1636,11 +1636,11 @@ tmux_launch() {
         TMUX_SUP_PID=$!
     fi
 
-    # Log pane (right): follow the debug log. A missing or closed pane costs
+    # Log pane (bottom, full width): follow the debug log. A missing or closed pane costs
     # only the log view: the inner run keeps appending to the file and can
     # never block, so no fallback reader is needed.
     # shellcheck disable=SC2016  # the pane shell expands $TM_EXCLUSIONS_TMUX_LOG
-    if ! "$TMUX_BIN" -S "$sock" split-window -d -t "$session" -h \
+    if ! "$TMUX_BIN" -S "$sock" split-window -d -t "$session" -v \
         'tail -n +1 -f -- "$TM_EXCLUSIONS_TMUX_LOG"' 2>/dev/null; then
         log_error "${MSG_TMUX_NO_PANE}"
     fi
@@ -2778,16 +2778,15 @@ record_scan_failure() {
 
 # --trace: list every directory the scan visits, in real time, on the trace
 # sink. A separate pass over the same root keeps the single consolidated work
-# traversal (#50) untouched, and applies the same path-based prune layers
-# (prune zones first, then known static exclusions) so the trace shows both the
-# directories that were looked at and where the walk stopped. Name-based
-# pruning (layer 3) is match-driven, not a path filter: replaying it would mean
-# duplicating the work expression, so this pass may still list real directories
-# below a match where the work scan already stopped. With
-# TM_EXCLUSIONS_NO_SCAN_PRUNE=1 both prune layers are empty, like the work scan.
+# traversal (#50) untouched, and applies the same prune layers in the same
+# order (prune zones, known static exclusions, then unconditional pattern
+# names) so the trace shows both the directories that were looked at and where
+# the walk stopped: a match such as node_modules is listed once, never its
+# children. With TM_EXCLUSIONS_NO_SCAN_PRUNE=1 (or keep rules, or --uninstall)
+# the layers the work scan skips are empty here too.
 trace_scan_walk() {
-    local root="$1" prune_roots="$2" static_roots="$3"
-    local walk_errors walk_rc walk_path root_glob
+    local root="$1" prune_roots="$2" static_roots="$3" uncond_names="${4:-}"
+    local walk_errors walk_rc walk_path root_glob pattern_name
     local diagnostic=""
     make_tmp_file walk_errors walk_errors || return 0
     # Same shape as the work expression: newline-containing paths and photo
@@ -2806,6 +2805,20 @@ trace_scan_walk() {
 ${prune_roots}${static_roots}
 EOF
         set -- "$@" ')' -o
+    fi
+    # Layer 3: an unconditional match is listed, then pruned, exactly where the
+    # work scan stops (never its children, e.g. node_modules/<package>).
+    if [[ -n "$uncond_names" ]]; then
+        set -- "$@" '(' -type d '('
+        local first_name=1
+        while IFS= read -r pattern_name; do
+            [[ -z "$pattern_name" ]] && continue
+            if [[ "$first_name" -eq 1 ]]; then first_name=0; else set -- "$@" -o; fi
+            set -- "$@" -name "$pattern_name"
+        done <<EOF
+${uncond_names}
+EOF
+        set -- "$@" ')' -print -prune ')' -o
     fi
     set -- "$@" -type d -print
     # Streamed, not collected: the trace must grow while the walk runs. The `if
@@ -2992,7 +3005,7 @@ EOF
         # --trace: the traversal trace runs first (same root, same path-based
         # prune layers), then the single work pass below produces the matches.
         if [[ "$TRACE" -eq 1 ]]; then
-            trace_scan_walk "$scan_root" "$prune_roots" "$static_roots"
+            trace_scan_walk "$scan_root" "$prune_roots" "$static_roots" "$uncond_names"
         fi
         start_activity "$MSG_SCANNING" "$scan_root" "$tmp_scan"
         if ! find "$@" > "$tmp_scan" 2>"$scan_errors"; then
