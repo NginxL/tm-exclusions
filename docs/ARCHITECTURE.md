@@ -63,7 +63,7 @@ The single consolidated `find` locates every directory matching any configured p
 **Phase 2: Sort and process**  
 The aggregated results are sorted lexically (`LC_ALL=C sort`) by the complete path after the first tab, then numerically by pattern ID for matches on the same path. This preserves embedded tabs and guarantees parents precede their children because an ancestor path is a strict string prefix of any descendant. Each candidate is then processed in order:
 
-1. Validate with `pattern_match_allowed` (e.g., **`target`** is accepted only when the parent directory looks like a Rust/Cargo, Maven, or Gradle project; **`worktrees`** is narrowed to typical Git/Cursor layouts).
+1. Validate with `pattern_match_allowed`. Apply, dry-run, and report-only log matches inside real application bundles (`<name>.app/Contents/…` with a `Contents/Info.plist`, extension matched without regard to case; a folder only named `*.app` is not one) as `SKIP`, counted as checked and skipped, in the report and trace, without requesting their Time Machine status. Uninstall can still find and remove past exclusions. Other guards check the pattern's context. For example, **`target`** needs a Rust/Cargo, Maven, or Gradle project marker in its parent, and **`worktrees`** needs a typical Git or Cursor layout.
 2. Skip if the path falls under a config-level prune zone (`is_pruned` — logs `MSG_PRUNE_SKIP`).
 3. Skip silently if the path is already covered by a previously-kept path (`is_covered_by_kept`). This prevents redundant exclusions for descendants of an already-excluded parent (e.g., if `~/Git/proj/node_modules` is kept, then `~/Git/proj/node_modules/.pnpm/foo/node_modules` is automatically skipped).
 4. If the path passes all checks, record it in the kept-paths file and apply the exclusion.
@@ -89,7 +89,7 @@ Paths containing newlines are pruned before discovery output reaches the line-ba
 
 - **Layer 1** prints each zone root once before pruning it; the scan reports one `PRUNE  <path> (scan skipped, not an exclusion)` entry per zone root (and the `Prune zones:` counter counts zones). Before #13 it reported one entry per nested match, which the traversal no longer visits. The zone is still never excluded from Time Machine.
 - **Layer 2** reuses the kept-file seed of the prefix-prune (#23): a static path seeded there already covers all of its descendants, so descending adds nothing. Static paths protected by (or protecting) a `keep` are not seeded and not pruned.
-- **Layer 3** is limited to patterns that `pattern_match_allowed()` never rejects. Guarded patterns (`target`, `worktrees`, `site-packages`, `.gradle`, `venv`, `virtualenv`, `Pods`, `.output`, listed in `pattern_is_guarded()`; a test keeps both lists in sync) may be dropped after discovery, so their subtrees keep being traversed. With any `keep` rule configured the layer is off: a `keep` decides per match whether a directory is excluded, so nothing can be assumed covered.
+- **Layer 3** applies to patterns without their own match guard. Every descendant of a skipped bundle match is also inside the bundle, so pruning below that match is safe. Guarded patterns (`target`, `worktrees`, `site-packages`, `.gradle`, `venv`, `virtualenv`, `Pods`, `.output`, listed in `pattern_is_guarded()`; a test keeps both lists in sync) may be dropped after discovery while leaving eligible descendants, so their subtrees keep being traversed. With any `keep` rule configured the layer is off: a `keep` decides per match whether a directory is excluded, so nothing can be assumed covered.
 - `--uninstall` bypasses the kept-prefix filter on purpose (every nested exclusion added by older versions must be removed individually), so only layer 1 applies there.
 - Only existing, shallow-enough (depth ≤ 6) directories that are not symbolic links become `-path` clauses; glob metacharacters in zone names are escaped. Anything else is simply handled by the post-filters.
 
@@ -143,6 +143,9 @@ All `tmutil` interaction goes through wrapper functions (`tm_is_excluded`, `tm_a
 Status reads are batched: before each decision pass (static rules, discovered matches, extra paths), `status_prefetch_file` reads every candidate path with `TM_EXCLUSIONS_STATUS_JOBS` (default 4) concurrent `tmutil isexcluded` processes and records the answers in `STATUS_CACHE`. `tm_is_excluded` then reads that table instead of paying one XPC round trip per path (0.07-0.15 s each, around a thousand paths per run). Writes stay sequential and in order, and the cache is dropped after each pass so the verification and migration phases read the real status.
 
 A background **sudo credential refresh** loop may start when a privileged path (outside `$HOME` and not user-writable) is processed, mirroring long interactive runs.
+
+`tm_add_exclusion` captures stderr from both direct and sudo calls. On failure,
+`process_path` puts that text on one line in the report, stderr log and trace.
 
 ### Cleanup and Signal Traps
 

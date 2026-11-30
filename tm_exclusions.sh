@@ -1840,10 +1840,34 @@ cannot_privileged_tmutil() {
     return 0
 }
 
-# Dynamic pattern matches: drop obvious false positives (legacy 2.x parity)
+# Bundle payloads can look like caches. Uninstall still needs to reach them.
+# A real bundle has <x>.app/Contents/Info.plist; a folder that is only named
+# *.app (a domain-named repository) is not one. macOS matches ".app" without
+# regard to case, so the glob does too (Bash 3.2: no ${var,,}).
+pattern_in_app_bundle() {
+    [[ "$MODE" != uninstall ]] || return 1
+    case "$1" in
+        *.[aA][pP][pP]/Contents/*) ;;
+        *) return 1 ;;
+    esac
+    local d="${1%/*}"
+    while [[ -n "$d" && "$d" != / ]]; do
+        case "$d" in
+            *.[aA][pP][pP])
+                # The same bundle must hold the path and the plist: a nested
+                # *.app without a plist does not borrow its parent's.
+                [[ "$1" = "$d/Contents/"* && -f "$d/Contents/Info.plist" ]] && return 0 ;;
+        esac
+        d="${d%/*}"
+    done
+    return 1
+}
+
+# Return 2 for a bundle match, which has its own report and trace reason.
 pattern_match_allowed() {
     local pat="$1"
     local dir="$2"
+    if pattern_in_app_bundle "$dir"; then return 2; fi
     local parent
     parent="$(dirname "$dir")"
 
@@ -2137,13 +2161,16 @@ tm_parent_excluded() {
 }
 
 # Returns 0 when the exclusion is added, 1 on failure, 3 when the addition
-# needs sudo and sudo cannot run without blocking.
+# needs sudo and sudo cannot run without blocking. Each tmutil call leaves its
+# stderr in process_path's add_stderr (stdout and status are preserved); when
+# the fixed-path fallback runs, its message replaces the first call's.
 tm_add_exclusion() {
     local path="$1"
+    add_stderr=""
     if [[ "${HAS_TMUTIL}" -eq 1 ]]; then
         if ! path_needs_privilege "$path"; then
             trace_event TMUTIL "addexclusion $path"
-            tmutil addexclusion "$path" 2>/dev/null && return 0
+            { add_stderr="$(tmutil addexclusion "$path" 2>&1 >&3)"; } 3>&1 && return 0
             path_under_home "$path" && return 1
             # Writable by `-w`, yet the attribute cannot be set (ACL, SIP, an
             # admin-group quirk): fall back to the fixed-path route.
@@ -2156,7 +2183,7 @@ tm_add_exclusion() {
             sudo_prepare_for_path "$path"
         fi
         trace_event TMUTIL "sudo addexclusion -p $path"
-        sudo tmutil addexclusion -p "$path" 2>/dev/null
+        { add_stderr="$(sudo tmutil addexclusion -p "$path" 2>&1 >&3)"; } 3>&1
     else
         trace_event TMUTIL "addexclusion $path (simulated)"
         return 0
@@ -2715,9 +2742,24 @@ EOF
     RULE_CATEGORY=""
 }
 
+# Cut $1 to $2 characters and set CAP_TEXT, ending with "..." when cut. A
+# byte-oriented locale (C, a LaunchAgent without LANG) counts bytes, so the cut
+# must not leave half of a UTF-8 character.
+cap_text() {
+    local text="$1" max="$2" probe="é"
+    CAP_TEXT="$text"
+    (( ${#text} > max )) || return 0
+    CAP_TEXT="${text:0:max}"
+    if (( ${#probe} > 1 )) && [[ "${text:max:1}" == [$'\x80'-$'\xbf'] ]]; then
+        while [[ "$CAP_TEXT" == *[$'\x80'-$'\xbf'] ]]; do CAP_TEXT="${CAP_TEXT%?}"; done
+        if [[ "$CAP_TEXT" == *[$'\xc0'-$'\xff'] ]]; then CAP_TEXT="${CAP_TEXT%?}"; fi
+    fi
+    CAP_TEXT="${CAP_TEXT}..."
+}
+
 # One decision path for static rules, dynamic matches and discovered paths.
 process_path() {
-    local path="$1" status size_col="" tm_rc=0
+    local path="$1" status size_col="" tm_rc=0 add_stderr=""
     TOTAL_CHECKED=$((TOTAL_CHECKED + 1))
     if keep_blocks "$path"; then
         TOTAL_SKIPPED=$((TOTAL_SKIPPED + 1))
@@ -2827,8 +2869,17 @@ process_path() {
             trace_event BLOCKED "$path ($MSG_SKIP_PRIVILEGED)"
         else
             excl_track_path "$path" B
-            record_error "$MSG_ADD_FAILED $path"
-            trace_event ERROR "$path ($MSG_ADD_FAILED)"
+            # One printable line: control bytes (CR, LF, ESC, tab...) become a
+            # space, runs collapse, and a long diagnostic is cut. High bytes
+            # stay, so UTF-8 text survives.
+            add_stderr="$(printf '%s' "$add_stderr" | LC_ALL=C tr '\000-\037\177' ' ' | LC_ALL=C tr -s ' ')"
+            add_stderr="${add_stderr# }"
+            add_stderr="${add_stderr% }"
+            cap_text "$add_stderr" 200
+            add_stderr="$CAP_TEXT"
+            local failure="$MSG_ADD_FAILED $path${add_stderr:+ ($add_stderr)}"
+            record_error "$failure"
+            trace_event ERROR "$failure"
         fi
     fi
 }
@@ -2930,8 +2981,8 @@ scan_root_reachable() {
     [[ "${#slashes}" -le 5 ]]
 }
 
-# Patterns whose matches pattern_match_allowed() can reject (a guard on the
-# parent or the path). A match of such a pattern may be dropped, so its
+# Patterns with their own guard in pattern_match_allowed(). A match of such a
+# pattern can be dropped while a descendant remains eligible, so its
 # subtree must keep being traversed (layer 3 never prunes below it).
 # Keep in sync with the case labels of pattern_match_allowed() — a test checks.
 pattern_is_guarded() {
@@ -3250,12 +3301,17 @@ EOF
     LC_ALL=C sort -t$'\t' -k2 -k1,1n "$all_results" > "$sorted_results"
     rm -f "$all_results"
 
-    # Same for the discovered matches: read every status once, in parallel,
-    # before the decision loop (the list is already sorted and stable).
-    local status_list
+    # Read statuses in parallel before processing the sorted matches. Bundle
+    # matches only need a SKIP entry, so leave them out of the status calls.
+    local status_list line matched_pattern
     if [[ "${HAS_TMUTIL}" -eq 1 ]] && ensure_tmp_dir; then
         status_list="${TMP_DIR}/status_dynamic"
-        cut -f2- "$sorted_results" > "$status_list" 2>/dev/null || : > "$status_list"
+        while IFS= read -r line; do
+            found_dir="${line#*$'\t'}"
+            if ! pattern_in_app_bundle "$found_dir"; then
+                printf '%s\n' "$found_dir"
+            fi
+        done < "$sorted_results" > "$status_list" || : > "$status_list"
         status_prefetch_file "$status_list"
         rm -f "$status_list"
     fi
@@ -3267,7 +3323,6 @@ EOF
         candidate_count=$((candidate_count))
         UI_TOTAL=$candidate_count
     fi
-    local line matched_pattern
     while IFS= read -r line; do
         [[ -z "$line" ]] && continue
         pattern_index="${line%%$'\t'*}"
@@ -3285,12 +3340,24 @@ EOF
         fi
 
         matched_pattern="${scan_patterns[pattern_index]}"
-        if ! pattern_match_allowed "$matched_pattern" "$found_dir"; then
+        if pattern_match_allowed "$matched_pattern" "$found_dir"; then
+            set_rule_context pattern "$matched_pattern"
+        elif [[ "$?" -eq 2 ]]; then
+            set_rule_context pattern "$matched_pattern"
+            TOTAL_CHECKED=$((TOTAL_CHECKED + 1))
+            TOTAL_SKIPPED=$((TOTAL_SKIPPED + 1))
+            # Detail line for --verbose only: the grouped summary has no label
+            # for a bundle skip, so an event there would leave an empty header.
+            if [[ "$VERBOSE" -eq 1 ]]; then
+                log_path_result bundle "$found_dir" "  $found_dir ($MSG_SKIP_APP_BUNDLE)"
+            fi
+            add_report_line "SKIP  $found_dir ($MSG_SKIP_APP_BUNDLE)"
+            trace_event SKIP "$found_dir ($MSG_SKIP_APP_BUNDLE)"
+            continue
+        else
             trace_event SKIP "$found_dir (guard: $matched_pattern)"
             continue
         fi
-
-        set_rule_context pattern "$matched_pattern"
 
         # Skip if a config-level prune zone covers this path.
         if is_pruned "$found_dir"; then

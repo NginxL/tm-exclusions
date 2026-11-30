@@ -2665,5 +2665,182 @@ else
     assert_true "fallback exclusion is gone after uninstall" test ! -s "$WR_STATE/fixed"
 fi
 
+# ---- Pattern matches in application bundles ----
+echo "--- Application bundle matches ---"
+APP_HOME="$TEST_HOME/app-home"
+APP_PATH="$APP_HOME/Tool Box.app/Contents/Resources/node_modules"
+PROJECT_PATH="$APP_HOME/project/node_modules"
+# A real bundle has Contents/Info.plist; the extension is matched without case.
+UPPER_PATH="$APP_HOME/Up.APP/Contents/Resources/node_modules"
+# Folders only named *.app are not bundles: they must still be excluded.
+DOMAIN_PATH="$APP_HOME/cal.app/node_modules"
+DOT_APP_PATH="$APP_HOME/.app/node_modules"
+NO_PLIST_PATH="$APP_HOME/foo.app/Contents/Resources/node_modules"
+# A nested *.app with no plist, outside the outer bundle's Contents, is not a bundle.
+FAKE_PATH="$APP_HOME/Outer.app/Fake.app/Contents/node_modules"
+# A nested app inside Outer.app/Contents is part of the outer bundle.
+NESTED_PATH="$APP_HOME/Outer.app/Contents/Inner.app/Contents/node_modules"
+mkdir -p "$FAKE_PATH" "$NESTED_PATH"
+: > "$APP_HOME/Outer.app/Contents/Info.plist"
+mkdir -p "$APP_PATH" "$PROJECT_PATH" "$UPPER_PATH" "$DOMAIN_PATH" "$DOT_APP_PATH" \
+    "$NO_PLIST_PATH" "$APP_HOME/bin"
+: > "$APP_HOME/Tool Box.app/Contents/Info.plist"
+: > "$APP_HOME/Up.APP/Contents/Info.plist"
+printf 'pattern|node_modules|dependencies\n' > "$APP_HOME/rules"
+cat > "$APP_HOME/bin/tmutil" <<'STUB'
+#!/bin/sh
+printf '%s %s\n' "$1" "$2" >> "$HOME/tmutil.calls"
+if [ "$1" = isexcluded ]; then
+    case "$2" in
+        */Tool\ Box.app/*) printf '[Excluded] %s\n' "$2" ;;
+        *) printf '[Included] %s\n' "$2" ;;
+    esac
+fi
+STUB
+chmod +x "$APP_HOME/bin/tmutil"
+APP_ENV=(env HOME="$APP_HOME" PATH="$APP_HOME/bin:$PATH"
+    TM_EXCLUSIONS_DEFAULT_CONF="$APP_HOME/rules" TM_EXCLUSIONS_REPORT="$APP_HOME/report")
+
+for mode in apply --dry-run --report-only; do
+    flags=(--trace)
+    case "$mode" in
+        apply) result="ADD  " ;;
+        --dry-run) flags+=("$mode"); result=WOULD ;;
+        --report-only) flags+=("$mode"); result="NEED " ;;
+    esac
+    : > "$APP_HOME/tmutil.calls"
+    assert_success_output "$APP_HOME/output" "bundle scan in $mode exits 0" \
+        "${APP_ENV[@]}" bash "$TM_EXCLUSIONS" "${flags[@]}"
+    assert_file_contains "$APP_HOME/report" "SKIP  $APP_PATH (inside an application bundle)" \
+        "$mode reports the bundle match as skipped"
+    assert_file_contains "$APP_HOME/output" "SKIP    $APP_PATH (inside an application bundle)" \
+        "$mode traces the bundle skip reason"
+    assert_eq 0 "$(grep -cF -- "$APP_PATH" "$APP_HOME/tmutil.calls" || true)" \
+        "$mode makes no tmutil calls for the bundle match"
+    assert_file_contains "$APP_HOME/report" "$result $PROJECT_PATH" \
+        "$mode still processes the project match"
+    assert_file_contains "$APP_HOME/report" "SKIP  $UPPER_PATH (inside an application bundle)" \
+        "$mode matches the .app extension without regard to case"
+    for not_bundle in "$DOMAIN_PATH" "$DOT_APP_PATH" "$NO_PLIST_PATH" "$FAKE_PATH"; do
+        assert_file_contains "$APP_HOME/report" "$result $not_bundle" \
+            "$mode still processes a *.app folder that is not a bundle: $not_bundle"
+    done
+    assert_file_contains "$APP_HOME/report" "SKIP  $NESTED_PATH (inside an application bundle)" \
+        "$mode skips a nested app inside the outer bundle's Contents"
+    assert_file_contains "$APP_HOME/report" 'Paths checked: 8' \
+        "$mode counts every bundle skip as a checked path"
+    assert_file_contains "$APP_HOME/report" 'Skipped: 3' \
+        "$mode counts only the three bundle skips as skipped"
+done
+
+assert_success_output "$APP_HOME/output" "bundle scan with --verbose exits 0" \
+    "${APP_ENV[@]}" bash "$TM_EXCLUSIONS" --verbose
+# The console detail line has two leading spaces and no SKIP token; the saved
+# report echoed in --verbose holds the "SKIP  <path> (...)" line instead.
+assert_true "--verbose lists the bundle skip like a path that is not found" \
+    grep -Fxq -- "  $APP_PATH (inside an application bundle)" "$APP_HOME/output"
+
+# A lone bundle match must not leave an empty category header without --verbose.
+ONLY_HOME="$TEST_HOME/app-only-home"
+mkdir -p "$ONLY_HOME/A.app/Contents/Resources/node_modules"
+: > "$ONLY_HOME/A.app/Contents/Info.plist"
+printf 'pattern|node_modules|dependencies\n' > "$ONLY_HOME/rules"
+assert_success_output "$ONLY_HOME/output" "a lone bundle match exits 0" \
+    env HOME="$ONLY_HOME" TM_EXCLUSIONS_DEFAULT_CONF="$ONLY_HOME/rules" \
+        TM_EXCLUSIONS_REPORT="$ONLY_HOME/report" bash "$TM_EXCLUSIONS"
+assert_file_contains "$ONLY_HOME/report" "SKIP  $ONLY_HOME/A.app/Contents/Resources/node_modules (inside an application bundle)" \
+    "the lone bundle match is still reported"
+assert_eq 0 "$(grep -c '══' "$ONLY_HOME/output" || true)" \
+    "no category header is printed when no line sits under it"
+
+# A bundle skip is neither "excluded on disk" nor "blocked": its 2 MiB stays out
+# of every disk-usage figure, which only count the project match.
+SIZE_HOME="$TEST_HOME/app-size-home"
+mkdir -p "$SIZE_HOME/A.app/Contents/Resources/node_modules" "$SIZE_HOME/p/node_modules" "$SIZE_HOME/bin"
+: > "$SIZE_HOME/A.app/Contents/Info.plist"
+head -c 2097152 /dev/zero > "$SIZE_HOME/A.app/Contents/Resources/node_modules/big"
+head -c 8192 /dev/zero > "$SIZE_HOME/p/node_modules/small"
+printf 'pattern|node_modules|dependencies\n' > "$SIZE_HOME/rules"
+cat > "$SIZE_HOME/bin/tmutil" <<'STUB'
+#!/bin/sh
+if [ "$1" = isexcluded ]; then printf '[Included] %s\n' "$2"; fi
+STUB
+chmod +x "$SIZE_HOME/bin/tmutil"
+assert_success_output "$SIZE_HOME/output" "bundle skip with disk usage enabled exits 0" \
+    env -u TM_EXCLUSIONS_SKIP_DU HOME="$SIZE_HOME" PATH="$SIZE_HOME/bin:$PATH" \
+        TM_EXCLUSIONS_DEFAULT_CONF="$SIZE_HOME/rules" TM_EXCLUSIONS_REPORT="$SIZE_HOME/report" \
+        bash "$TM_EXCLUSIONS"
+assert_file_contains "$SIZE_HOME/report" "ADD   $SIZE_HOME/p/node_modules" \
+    "the project match is measured and added"
+assert_file_contains "$SIZE_HOME/report" "SKIP  $SIZE_HOME/A.app/Contents/Resources/node_modules (inside an application bundle)" \
+    "the bundle match is skipped with disk usage enabled"
+assert_file_lacks_regex "$SIZE_HOME/report" '(Excluded on disk \(total\)|New this run): [0-9.]+[MG]' \
+    "a bundle skip adds nothing to the excluded sizes"
+assert_file_lacks_regex "$SIZE_HOME/report" 'Under blocked or failed rules' \
+    "a bundle skip is not counted as blocked"
+
+: > "$APP_HOME/tmutil.calls"
+assert_success_output "$APP_HOME/output" "uninstall with a bundle match exits 0" \
+    "${APP_ENV[@]}" bash "$TM_EXCLUSIONS" --uninstall
+assert_file_contains "$APP_HOME/report" "REMOVE $APP_PATH" \
+    "uninstall removes the previous bundle exclusion"
+assert_file_contains "$APP_HOME/tmutil.calls" "removeexclusion $APP_PATH" \
+    "uninstall calls tmutil for the bundle match"
+
+# ---- tmutil addexclusion diagnostics ----
+echo "--- tmutil addexclusion diagnostics ---"
+ADD_HOME="$TEST_HOME/add-home"
+ADD_SYSTEM="$TEST_HOME/add-system"
+mkdir -p "$ADD_HOME/bin" "$ADD_HOME/failed" "$ADD_HOME/long" "$ADD_HOME/wide" "$ADD_HOME/silent" "$ADD_SYSTEM"
+cat > "$ADD_HOME/rules" <<CONF
+path|$ADD_HOME/failed|failed add
+path|$ADD_HOME/silent|failed add without a diagnostic
+path|$ADD_HOME/long|failed add with a very long diagnostic
+path|$ADD_SYSTEM|failed system add
+CONF
+cat > "$ADD_HOME/bin/tmutil" <<'STUB'
+#!/bin/sh
+case "$1" in
+    isexcluded) printf '[Included] %s\n' "$2" ;;
+    addexclusion)
+        case "$2" in
+            */failed) printf 'Refused by Time Machine\r\nThe operation\twas \033[31mdenied\n' >&2 ;;
+            */long) printf '%0300d\n' 0 | tr 0 x >&2 ;;
+            */wide) printf 'x%s\n' "$(printf 'é%.0s' $(seq 150))" >&2 ;;
+            -p) printf '%s\n' 'Fixed-path exclusion failed' >&2 ;;
+        esac
+        exit 1 ;;
+esac
+STUB
+chmod +x "$ADD_HOME/bin/tmutil"
+ADD_RC=0
+env HOME="$ADD_HOME" PATH="$ADD_HOME/bin:$PATH" \
+    TM_EXCLUSIONS_DEFAULT_CONF="$ADD_HOME/rules" TM_EXCLUSIONS_REPORT="$ADD_HOME/report" \
+    bash "$TM_EXCLUSIONS" --trace > "$ADD_HOME/out" 2> "$ADD_HOME/err" || ADD_RC=$?
+assert_eq 1 "$ADD_RC" "failed adds still exit nonzero"
+add_failure="Error excluding: $ADD_HOME/failed (Refused by Time Machine The operation was [31mdenied)"
+assert_file_contains "$ADD_HOME/report" "ERROR $add_failure" "the report includes multiline stderr on one line, control characters replaced"
+long_diag="$(printf '%0200d' 0 | tr 0 x)..."
+assert_file_contains "$ADD_HOME/report" "ERROR Error excluding: $ADD_HOME/long ($long_diag)" \
+    "a long diagnostic is cut at 200 characters"
+assert_eq 0 "$(LC_ALL=C grep -c "$(printf '\033')" "$ADD_HOME/report" || true)" \
+    "the report holds no escape character from stderr"
+assert_true "the stderr log includes the same one-line diagnostic" \
+    grep -Fxq -- "$add_failure" "$ADD_HOME/err"
+assert_file_contains "$ADD_HOME/err" "ERROR   $add_failure" "the trace includes the same one-line diagnostic"
+assert_true "an empty diagnostic adds no suffix and does not reuse an earlier one" \
+    grep -Fxq -- "Error excluding: $ADD_HOME/silent" "$ADD_HOME/err"
+assert_file_contains "$ADD_HOME/report" "ERROR Error excluding: $ADD_SYSTEM (Fixed-path exclusion failed)" \
+    "the report includes stderr from a privileged add"
+
+# A byte-oriented locale (C) must not cut a UTF-8 character in half.
+printf 'path|%s|wide diagnostic\n' "$ADD_HOME/wide" > "$ADD_HOME/rules-wide"
+env HOME="$ADD_HOME" PATH="$ADD_HOME/bin:$PATH" LC_ALL=C \
+    TM_EXCLUSIONS_DEFAULT_CONF="$ADD_HOME/rules-wide" TM_EXCLUSIONS_REPORT="$ADD_HOME/report-wide" \
+    bash "$TM_EXCLUSIONS" > "$ADD_HOME/out-wide" 2> "$ADD_HOME/err-wide" || true
+wide_diag="x$(printf 'é%.0s' $(seq 99))..."
+assert_file_contains "$ADD_HOME/report-wide" "ERROR Error excluding: $ADD_HOME/wide ($wide_diag)" \
+    "the byte-locale cut stops before a partial UTF-8 character"
+
 # ---- Summary ----
 test_summary
