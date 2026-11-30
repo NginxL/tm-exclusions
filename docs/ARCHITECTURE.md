@@ -125,7 +125,16 @@ Static, dynamic and discovered paths share `process_path()`. For each path:
 
 This makes the tool **idempotent**: running it multiple times produces the same result.
 
-Status checks run `tmutil isexcluded` directly for all paths. Mutations **outside `$HOME`** (for example `/Applications`) use **`sudo tmutil … -p`** (privileged sticky exclusions). When stdin is not a TTY and there is no **passwordless sudo** cache (`sudo -n` fails), required system mutations are **reported as errors** with exit 1 and a clear log/report line so CI and automated smoke tests do not block on a sudo password.
+Status checks run `tmutil isexcluded` directly for all paths; it answers `[Excluded]` for both kinds of exclusion below.
+
+The mutation route follows the **write permission**, not the location (`path_needs_privilege()`):
+
+- A path under `$HOME`, or a path outside it that the user can write (`[[ -w path ]]`, for example `/opt/homebrew/Cellar` on Apple Silicon), takes plain **`tmutil addexclusion`** / `removeexclusion`: an extended attribute on the item, no sudo. If the attribute cannot be set on such a path outside `$HOME` (ACL, SIP), `tm_add_exclusion()` falls back to the fixed-path route below.
+- A path outside `$HOME` that the user cannot write (for example `/private/var/folders`, `/Library/Developer/CoreSimulator`) uses **`sudo tmutil … -p`** (privileged fixed-path exclusions). `-w` is always true for root, so root keeps this route for every path outside `$HOME`. A path that no longer exists (`--uninstall --force`) keeps it too.
+
+When stdin is not a TTY and there is no **passwordless sudo** cache (`sudo -n` fails), required privileged mutations are **reported as privilege-blocked** (`Blocked (privileges)`, apart from `Errors`) with exit 1 and a clear log/report line so CI and automated smoke tests do not block on a sudo password.
+
+`--uninstall` on a user-writable path outside `$HOME` removes the attribute without sudo, then reads the status again. If the path is still excluded and its parent is not, a fixed-path exclusion is left (set by an older version, which routed every path outside `$HOME` through `sudo … -p`, or by the fallback above): it is removed with `sudo tmutil removeexclusion -p`, or reported as privilege-blocked when sudo cannot run. If the parent is excluded, the status is inherited (`tmutil isexcluded` answers `[Excluded]` for everything below an excluded directory) and says nothing about this path, so sudo is not called. A fixed-path exclusion hidden under an excluded parent is therefore found by the next `--uninstall`, once the parent is no longer excluded.
 
 ### tmutil Wrappers
 
@@ -133,7 +142,7 @@ All `tmutil` interaction goes through wrapper functions (`tm_is_excluded`, `tm_a
 
 Status reads are batched: before each decision pass (static rules, discovered matches, extra paths), `status_prefetch_file` reads every candidate path with `TM_EXCLUSIONS_STATUS_JOBS` (default 4) concurrent `tmutil isexcluded` processes and records the answers in `STATUS_CACHE`. `tm_is_excluded` then reads that table instead of paying one XPC round trip per path (0.07-0.15 s each, around a thousand paths per run). Writes stay sequential and in order, and the cache is dropped after each pass so the verification and migration phases read the real status.
 
-A background **sudo credential refresh** loop may start when a privileged path is processed, mirroring long interactive runs.
+A background **sudo credential refresh** loop may start when a privileged path (outside `$HOME` and not user-writable) is processed, mirroring long interactive runs.
 
 ### Cleanup and Signal Traps
 
