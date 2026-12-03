@@ -464,7 +464,7 @@ chmod +x "${NOBREW_BIN}/"*
 # otherwise hold the capture pipe open for up to 55 s per run.
 NOBREW_OUT="${TEST_HOME}/nobrew-out.txt"
 NOBREW_RC=0
-env -u TM_EXCLUSIONS_SKIP_INVENTORY TM_EXCLUSIONS_SKIP_DU=1 HOME="${TEST_HOME}" PATH="${NOBREW_BIN}:/usr/bin:/bin" \
+env -u TM_EXCLUSIONS_SKIP_INVENTORY TM_EXCLUSIONS_SKIP_DU=1 HOME="${TEST_HOME}" PATH="${TEST_SHIM_DIR}:${NOBREW_BIN}:/usr/bin:/bin" \
     bash "$TM_EXCLUSIONS" --verbose --dry-run > "${NOBREW_OUT}" 2>&1 || NOBREW_RC=$?
 assert_eq 0 "${NOBREW_RC}" "brew absent: --verbose --dry-run exits 0"
 assert_file_contains "${NOBREW_OUT}" "brew not found in PATH" \

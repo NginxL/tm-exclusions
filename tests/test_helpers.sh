@@ -16,6 +16,43 @@ ROOT="${SCRIPT_DIR}"
 # shellcheck disable=SC2034
 TM_EXCLUSIONS="${SCRIPT_DIR}/tm_exclusions.sh"
 
+# Pinned test interpreter: /bin/bash (Bash 3.2 on macOS, which is what the
+# project targets; the system bash on Linux, so Linux CI does not check 3.2).
+# A newer bash first in PATH never leaks into the suites (see the shim setup
+# below). Override with TEST_BASH=/path/to/bash.
+# shellcheck disable=SC2034
+if [[ -z "${TEST_BASH:-}" ]]; then
+    if [[ -x /bin/bash ]]; then
+        TEST_BASH=/bin/bash
+    else
+        TEST_BASH="$(command -v bash)" || exit 1
+        [[ "$TEST_BASH" = /* ]] || TEST_BASH="$PWD/$TEST_BASH"
+    fi
+fi
+export TEST_BASH
+# A `bash` symlink to the pinned interpreter (scripts/test-shim.sh: per-user
+# 700 dir, hard refusal on a planted symlink, foreign owner or wrong mode),
+# kept first in PATH so every `bash` the suites or their children start runs
+# under TEST_BASH: bare and `VAR=value`-prefixed calls, `env`, `bash -c`
+# children, scripts the suites run, hook internals and `#!/usr/bin/env bash`
+# fixtures. The Makefile sets this up for `make test`; direct suite runs set
+# it up here, aborting when verification fails. Tests that rebuild PATH from
+# scratch must keep it first (TEST_SHIM_DIR).
+# shellcheck disable=SC2034
+_shim_bash="$TEST_BASH"
+_shim_want="${TEST_SHIM_DIR:-}"
+TEST_SHIM_DIR="$(TEST_BASH="$_shim_bash" TEST_SHIM_DIR="$_shim_want" \
+    "$_shim_bash" "$SCRIPT_DIR/scripts/test-shim.sh")" \
+    || { printf 'test_helpers.sh: test shim setup failed\n' >&2; exit 1; }
+export TEST_SHIM_DIR
+case "${PATH}" in
+    "${TEST_SHIM_DIR}"|"${TEST_SHIM_DIR}":*) ;;
+    *) PATH="${TEST_SHIM_DIR}:${PATH}"; export PATH ;;
+esac
+# shellcheck disable=SC2016 # expanded by the inner bash
+printf 'test shell: %s; test interpreter: %s (%s)\n' \
+    "$BASH_VERSION" "$TEST_BASH" "$("$TEST_BASH" -c 'echo $BASH_VERSION')" >&2
+
 # Test counters
 TESTS_RUN=0
 TESTS_PASSED=0
