@@ -4422,9 +4422,11 @@ show_help() {
 # (9171049)" on it, "1.4.1 (9171049, untagged)" when the tag is not reachable
 # (shallow clone, no tags, other version). Otherwise (make install, Homebrew,
 # an unrelated repository), without git, or when git describe fails, the plain
-# VERSION is printed. One git call per invocation; each caller runs it once.
+# VERSION is printed. Two read-only git calls per invocation (describe, then
+# status for the dirty flag); neither writes into the checkout, .git/index
+# included; each caller runs it once.
 display_version() {
-    local script_dir="" ceiling="" desc="" rest="" count=0 sha="" dirty="" untagged=""
+    local script_dir="" ceiling="" desc="" status="" rest="" count=0 sha="" dirty="" untagged=""
     script_dir="$(resolve_script_dir)" || script_dir=""
     if [[ -n "$script_dir" && -e "$script_dir/.git" \
         && -f "$script_dir/locales/en.sh" && -f "$script_dir/config/default.conf" ]] \
@@ -4436,12 +4438,22 @@ display_version() {
         # keeps git's safe.directory ownership check and core.worktree.
         ceiling="${script_dir%/*}"
         [[ -n "$ceiling" ]] || ceiling="/"
+        # No --dirty on describe: it refreshes the index and rewrites
+        # .git/index (even with GIT_OPTIONAL_LOCKS=0), which a read-only
+        # command must not do (#171; a root run could leave it root-owned).
+        # The dirty flag comes from a second call, status with optional locks
+        # disabled: it refreshes in memory only and never writes the index.
         desc="$(unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
-            GIT_CEILING_DIRECTORIES="$ceiling" git -C "$script_dir" describe --tags --long --always --dirty --abbrev=7 \
+            GIT_CEILING_DIRECTORIES="$ceiling" git -C "$script_dir" --no-optional-locks describe --tags --long --always --abbrev=7 \
                 --match "v${VERSION}" 2>/dev/null)" || desc=""
-        if [[ "$desc" == *-dirty ]]; then
-            dirty=", dirty"
-            desc="${desc%-dirty}"
+        if [[ -n "$desc" ]]; then
+            status="$(unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+                GIT_CEILING_DIRECTORIES="$ceiling" git -C "$script_dir" --no-optional-locks status \
+                    --porcelain --untracked-files=no 2>/dev/null)" || desc=""
+            # A failed status (corrupt or unreadable index) does not establish
+            # that the checkout is clean: fall back to the plain VERSION, as
+            # describe --dirty failing did before.
+            [[ -z "$status" ]] || dirty=", dirty"
         fi
         if [[ "$desc" == "v${VERSION}-"* ]]; then
             rest="${desc#"v${VERSION}-"}"

@@ -112,6 +112,54 @@ assert_eq "tm-exclusions ${EXPECTED_VERSION}+2 ($HEAD_SHA, dirty)" "$(cat "$TEST
 (cd "$REPO" && bash "$PLAIN/tm_exclusions.sh" --version) > "$TEST_HOME/plain-in-repo.out" 2>/dev/null || true
 assert_eq "tm-exclusions $EXPECTED_VERSION" "$(cat "$TEST_HOME/plain-in-repo.out")" "plain copy run from a git cwd stays plain"
 
+# ---- Read-only: the checkout is never written (#171) ----
+echo ""
+echo "--- Read-only checkout ---"
+# git describe --dirty refreshes the index and rewrites .git/index, even with
+# GIT_OPTIONAL_LOCKS=0. A touched tracked file (stat data stale, content the
+# same) is what makes the index refresh write; neither --version nor the
+# report header may change the inode or the bytes of .git/index.
+# shellcheck disable=SC2012 # ls -i is the portable way to read an inode (macOS and Linux)
+index_state() { # <repo>: inode and checksum of .git/index
+    printf '%s %s\n' "$(ls -i "$1/.git/index" | awk '{print $1}')" "$(cksum < "$1/.git/index")"
+}
+RO="$TEST_HOME/readonly"
+copy_script "$RO"
+init_repo "$RO"
+tgit -C "$RO" tag "v$EXPECTED_VERSION"
+RO_SHA="$(tgit -C "$RO" rev-parse --short=7 HEAD)"
+sleep 1
+touch "$RO/config/default.conf"
+BEFORE="$(index_state "$RO")"
+version_run "$TEST_HOME/ro.out" "$RO/tm_exclusions.sh" || true
+assert_eq "tm-exclusions $EXPECTED_VERSION ($RO_SHA)" "$(cat "$TEST_HOME/ro.out")" "touched but unchanged file is not dirty"
+assert_eq "$BEFORE" "$(index_state "$RO")" "--version leaves .git/index untouched (inode and bytes)"
+echo "edit" >> "$RO/config/default.conf"
+BEFORE="$(index_state "$RO")"
+version_run "$TEST_HOME/ro-dirty.out" "$RO/tm_exclusions.sh" || true
+assert_eq "tm-exclusions $EXPECTED_VERSION ($RO_SHA, dirty)" "$(cat "$TEST_HOME/ro-dirty.out")" "modified file is still reported dirty"
+assert_eq "$BEFORE" "$(index_state "$RO")" "dirty --version leaves .git/index untouched"
+touch "$RO/locales/en.sh"
+mkdir -p "$TEST_HOME/ro-home/.config/tm_exclusions"
+: > "$TEST_HOME/ro-home/.config/tm_exclusions/custom.conf"
+: > "$TEST_HOME/rules"
+BEFORE="$(index_state "$RO")"
+env HOME="$TEST_HOME/ro-home" TM_EXCLUSIONS_DEFAULT_CONF="$TEST_HOME/rules" \
+    TM_EXCLUSIONS_REPORT="$TEST_HOME/ro-report.txt" \
+    bash "$RO/tm_exclusions.sh" --report-only --quiet > /dev/null 2>&1 || true
+assert_eq "$BEFORE" "$(index_state "$RO")" "a report run leaves .git/index untouched"
+
+# A corrupt index: describe still works without --dirty, but status fails. A
+# failed status must not be read as "clean": plain version, no stderr output.
+BAD="$TEST_HOME/badindex"
+copy_script "$BAD"
+init_repo "$BAD"
+tgit -C "$BAD" tag "v$EXPECTED_VERSION"
+printf 'not an index' > "$BAD/.git/index"
+version_run "$TEST_HOME/badindex.out" "$BAD/tm_exclusions.sh" || true
+assert_eq "tm-exclusions $EXPECTED_VERSION" "$(cat "$TEST_HOME/badindex.out")" "corrupt .git/index: plain version, not a clean build"
+assert_eq "" "$(cat "$TEST_HOME/badindex.out.err")" "corrupt .git/index: no stderr output"
+
 # ---- Git worktree (.git is a file) ----
 echo ""
 echo "--- Git worktree ---"
@@ -242,6 +290,7 @@ assert_true "plain report header is the plain version" grep -qx "tm-exclusions $
 # ---- VERSION and make version stay plain ----
 echo ""
 echo "--- VERSION unchanged ---"
+# shellcheck disable=SC2016 # the expression is expanded by eval
 assert_true "VERSION is X.Y.Z" eval '[[ "$EXPECTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]'
 
 test_summary
