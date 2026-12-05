@@ -529,6 +529,73 @@ else
     printf "%b  FAIL%b release.yml has no PAT fallback and no continue-on-error on the tap token step\n" "$RED" "$NC"
 fi
 
+# A backfill of an older tag must not roll the Homebrew formula backwards.
+cat > "$WORK/skip-older.sh" <<'SKIP'
+current="$(sed -n 's/^  version "\(.*\)"/\1/p' "$1" | head -n1)"
+if [ -n "$current" ]; then
+    newest="$(printf '%s\n' "$current" "$VERSION" | sort -V | tail -n1)"
+    if [ "$VERSION" != "$newest" ]; then
+        echo "Skipping tap update: ${TAG} is older than the formula already on the tap (v${current})."
+        exit 0
+    fi
+fi
+echo "would update"
+SKIP
+printf '%s\n' '  version "1.4.1"' > "$WORK/tap-version.rb"
+
+TESTS_RUN=$((TESTS_RUN + 1))
+_rc_old=0
+_out_old="$(TAG=v1.3.0 VERSION=1.3.0 bash "$WORK/skip-older.sh" "$WORK/tap-version.rb")" || _rc_old=$?
+if [[ "$_rc_old" -eq 0 ]] && grep -q "Skipping tap update: v1.3.0" <<<"$_out_old" && ! grep -q "would update" <<<"$_out_old"; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    printf "%b  PASS%b An older tag skips the tap update\n" "$GREEN" "$NC"
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+    printf "%b  FAIL%b An older tag skips the tap update (rc=%d output: '%s')\n" "$RED" "$NC" "$_rc_old" "$_out_old"
+fi
+
+TESTS_RUN=$((TESTS_RUN + 1))
+_rc_cur=0
+_out_cur="$(TAG=v1.4.1 VERSION=1.4.1 bash "$WORK/skip-older.sh" "$WORK/tap-version.rb")" || _rc_cur=$?
+if [[ "$_rc_cur" -eq 0 ]] && grep -q "would update" <<<"$_out_cur"; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    printf "%b  PASS%b The current tag still updates the tap\n" "$GREEN" "$NC"
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+    printf "%b  FAIL%b The current tag still updates the tap (rc=%d output: '%s')\n" "$RED" "$NC" "$_rc_cur" "$_out_cur"
+fi
+
+TESTS_RUN=$((TESTS_RUN + 1))
+_rc_new=0
+_out_new="$(TAG=v1.5.0 VERSION=1.5.0 bash "$WORK/skip-older.sh" "$WORK/tap-version.rb")" || _rc_new=$?
+if [[ "$_rc_new" -eq 0 ]] && grep -q "would update" <<<"$_out_new"; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    printf "%b  PASS%b A newer tag still updates the tap\n" "$GREEN" "$NC"
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+    printf "%b  FAIL%b A newer tag still updates the tap (rc=%d output: '%s')\n" "$RED" "$NC" "$_rc_new" "$_out_new"
+fi
+
+TESTS_RUN=$((TESTS_RUN + 1))
+if grep -q "Skipping tap update" "$WORKFLOW" && grep -q "sort -V" "$WORKFLOW"; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    printf "%b  PASS%b release.yml skips a tap update when the tag is older\n" "$GREEN" "$NC"
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+    printf "%b  FAIL%b release.yml skips a tap update when the tag is older\n" "$RED" "$NC"
+fi
+
+TESTS_RUN=$((TESTS_RUN + 1))
+_skip_line="$(grep -n "Skipping tap update" "$WORKFLOW" | head -1 | cut -d: -f1)"
+_formula_line="$(grep -n "test -f Formula/tm-exclusions.rb" "$WORKFLOW" | head -1 | cut -d: -f1)"
+if [[ -n "$_skip_line" && -n "$_formula_line" && "$_skip_line" -lt "$_formula_line" ]]; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    printf "%b  PASS%b the repo formula is checked only after the tap version skip\n" "$GREEN" "$NC"
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+    printf "%b  FAIL%b the repo formula is checked only after the tap version skip (skip=%s formula=%s)\n" "$RED" "$NC" "$_skip_line" "$_formula_line"
+fi
+
 # ---------------------------------------------------------------------------
 # 7. Regression — full copy + patch sequence end-to-end
 # ---------------------------------------------------------------------------
@@ -728,8 +795,12 @@ for operation in edit create; do
     for notes in true false; do
         view_status=0
         [[ "$operation" = edit ]] || view_status=1
-        expected=(release "$operation" v1.2.3 --title "tm-exclusions v1.2.3")
-        if [[ "$notes" = true ]]; then
+        expected=(release "$operation" v1.2.3)
+        if [[ "$operation" = create ]]; then
+            expected+=(--draft)
+        fi
+        expected+=(--title "tm-exclusions v1.2.3")
+        if [[ "$operation" = create && "$notes" = true ]]; then
             expected+=(--notes-file release_notes.md)
         elif [[ "$operation" = create ]]; then
             expected+=(--generate-notes)
@@ -836,5 +907,81 @@ assert_true "make release: the release commit is signed (-S)" \
 assert_true "make release: a missing signing key stops the target before the bump" \
     grep -q 'the release commit must be signed' "$REPO_MAKEFILE"
 
+# ---------------------------------------------------------------------------
+# 11. Attested release assets — provenance is attached without changing
+#     the Homebrew tarball URL (GitHub's auto tag archive).
+# ---------------------------------------------------------------------------
+echo ""
+echo "--- Attested release assets (release.yml) ---"
+
+assert_true "release.yml requests id-token: write for Sigstore" \
+    grep -q "id-token: write" "$WORKFLOW"
+assert_true "release.yml requests attestations: write" \
+    grep -q "attestations: write" "$WORKFLOW"
+assert_true "attest-build-provenance is pinned to v4.2.2 by full SHA" \
+    grep -qF "uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2" "$WORKFLOW"
+# shellcheck disable=SC2016
+assert_true "Homebrew SHA256 is still computed from archive/refs/tags" \
+    grep -qF 'URL="https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz"' "$WORKFLOW"
+# shellcheck disable=SC2016
+assert_true "the Sigstore bundle is uploaded as *.intoto.jsonl" \
+    grep -qF 'BUNDLE_ASSET="${ARCHIVE}.intoto.jsonl"' "$WORKFLOW"
+assert_true "new releases are created as drafts" \
+    grep -qF -- '--draft --title' "$WORKFLOW"
+# shellcheck disable=SC2016
+assert_true "the release is published only after the attested assets are uploaded" \
+    bash -c 'awk "
+        /^          gh release upload / { upload = NR }
+        /^          gh release edit .*--draft=false/ { publish = NR }
+        END { exit !(upload && publish > upload) }
+    " "$1"' _ "$WORKFLOW"
+
+awk '
+    /^      - name: Build signed release assets$/ { step = 1; next }
+    step && /^        run: \|$/ { body = 1; next }
+    body && /^      - / { exit }
+    body { sub(/^          /, ""); print }
+' "$WORKFLOW" > "$WORK/build-assets.sh"
+assert_true "the build-assets step can be extracted from release.yml" \
+    test -s "$WORK/build-assets.sh"
+assert_true "the build-assets step enables pipefail before git archive" \
+    grep -q "set -euo pipefail" "$WORK/build-assets.sh"
+
+_assets_out="${WORK}/assets-output"
+: > "$_assets_out"
+_assets_dir="${WORK}/assets-run"
+mkdir -p "$_assets_dir"
+# Build an isolated git fixture so this test does not depend on a .git
+# directory in the tree under test (add-category.sh runs make check on a
+# source-only copy, and linked worktrees have a .git file, not a directory).
+_fixture="${WORK}/archive-fixture"
+mkdir -p "$_fixture"
+printf '%s\n' '#!/bin/bash' 'echo tm-exclusions' > "$_fixture/tm_exclusions.sh"
+git -C "$_fixture" init -q
+git -C "$_fixture" config user.name "tm-exclusions-test"
+git -C "$_fixture" config user.email "test@example.com"
+git -C "$_fixture" add tm_exclusions.sh
+git -C "$_fixture" commit -q --no-gpg-sign -m "fixture"
+_build_rc=0
+_build_out="$(
+    cd "$_assets_dir" || exit 1
+    GIT_DIR="${_fixture}/.git" \
+    TAG=v0.0.0-test \
+    GITHUB_OUTPUT="$_assets_out" \
+    bash -e "$WORK/build-assets.sh" 2>&1
+)" || _build_rc=$?
+assert_eq 0 "$_build_rc" "extracted build-assets script exits 0 (output: ${_build_out})"
+assert_true "build-assets writes archive= to GITHUB_OUTPUT" \
+    grep -q "^archive=tm-exclusions-v0.0.0-test.tar.gz$" "$_assets_out"
+assert_true "the deterministic tarball was created" \
+    test -s "${_assets_dir}/tm-exclusions-v0.0.0-test.tar.gz"
+assert_true "SHA256SUMS names the tarball" \
+    grep -q "  tm-exclusions-v0.0.0-test.tar.gz$" "${_assets_dir}/SHA256SUMS"
+# shellcheck disable=SC2016  # $1 is a bash -c positional, not a test-script expansion
+assert_true "the archive contains the CLI under the tag prefix" \
+    bash -c 'tar -tzf "$1" | grep -q "^tm-exclusions-v0.0.0-test/tm_exclusions.sh$"' _ "${_assets_dir}/tm-exclusions-v0.0.0-test.tar.gz"
+# shellcheck disable=SC2016
+assert_true "SHA256SUMS verifies the tarball" \
+    bash -c 'cd "$1" || exit 1; if command -v sha256sum >/dev/null 2>&1; then sha256sum -c SHA256SUMS --strict; else shasum -a 256 -c SHA256SUMS; fi' _ "$_assets_dir"
 
 test_summary
