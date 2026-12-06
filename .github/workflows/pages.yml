@@ -16,15 +16,11 @@ concurrency:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 jobs:
   build:
-    # GitHub-hosted runner on purpose: this job holds `pages: write` and
-    # `id-token: write`, and the site build only needs Bash and awk
-    # (scripts/build-site.sh), so it does not run on the self-hosted pool
-    # shared with pull-request jobs.
+    # The site build only needs Bash and awk (scripts/build-site.sh).
+    # `pages: write` and `id-token: write` stay on the deploy job.
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -43,6 +39,9 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

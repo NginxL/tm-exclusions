@@ -46,7 +46,7 @@ When the changelog has no release notes, initial publication uses GitHub-generat
 
 After a **`v*`** tag is pushed, `.github/workflows/release.yml` creates/updates the GitHub Release (injecting release notes extracted directly from `CHANGELOG.md`) and updates **`Formula/tm-exclusions.rb`** in **`qveys/homebrew-tools`** using a token **minted per job by the Housekeeper App** for that repository only (`owner: qveys`, `repositories: homebrew-tools`, `Contents: write`). Nothing long-lived is stored: the token expires with the job.
 
-Repository secret **`HOMEBREW_TOKEN`** remains a fallback for when the App is not installed on the tap. If you use it, make it a **fine-grained** token, not a classic PAT: resource owner `qveys`, repository access limited to `qveys/homebrew-tools`, permission **Contents: Read and write** (Metadata: Read is added automatically). The workflow accepts `RELEASE_TOKEN` as an alternative secret name. When neither is available the job fails with an `::error::` annotation instead of silently leaving the tap on the previous version.
+The Housekeeper App is installed on `qveys/homebrew-tools`. The workflow identifies it with its public Client ID (`Iv23lit6RUopXahrI5WB`, overridable via the `HOUSEKEEPER_CLIENT_ID` repository variable) and a per-job token minted from `HOUSEKEEPER_PRIVATE_KEY`. There is no PAT fallback. If the App cannot mint a token, the job fails with an `::error::` annotation instead of silently leaving the tap on the previous version.
 
 Then:
 
@@ -59,9 +59,23 @@ brew install tm-exclusions
 
 ### Tap formula sync
 
-The release job (`.github/workflows/release.yml`) **fully replaces** `Formula/tm-exclusions.rb` in the tap with this repo’s copy at the released tag, then patches the `url`, `sha256`, and `version` lines. The install stanza therefore always matches what the release tarball actually ships — no manual sync required when the install layout changes.
+The release job (`.github/workflows/release.yml`) **fully replaces** `Formula/tm-exclusions.rb` in the tap with this repo’s copy at the released tag, then patches the `url`, `sha256`, and `version` lines. The install stanza therefore always matches what the release tarball actually ships — no manual sync required when the install layout changes. If the tag being processed is **older** than the version already on the tap (for example when backfilling attested assets on an earlier release), the job leaves the tap unchanged so Homebrew does not roll back.
 
-If a past release (e.g. before this auto-sync was in place) left a stale install stanza in the tap, re-run the workflow manually against that tag to re-sync without cutting a new release: **Actions → Release → Run workflow** (select `master` as the branch — older tags predate the `workflow_dispatch` trigger) **→ tag: `vX.Y.Z`**.
+To refresh attested assets on an already-published tag without cutting a new release, re-run the workflow: **Actions → Release → Run workflow** (select `master` as the branch — older tags predate the `workflow_dispatch` trigger) **→ tag: `vX.Y.Z`**. That re-run rebuilds and re-uploads the attested source archive, `SHA256SUMS`, and the Sigstore bundle for that tag (existing release notes are left unchanged) and does not move the tap backwards. To refresh the current Homebrew formula, re-run the **current** tag, or publish a newer one.
+
+## Attested release assets
+
+The release workflow attaches three extra assets, separate from the Homebrew tarball:
+
+| Asset | Role |
+|-------|------|
+| `tm-exclusions-<tag>.tar.gz` | Deterministic `git archive` of the tagged commit (`gzip -n`, so the hash does not depend on the build time) |
+| `SHA256SUMS` | SHA-256 of that archive |
+| `tm-exclusions-<tag>.tar.gz.intoto.jsonl` | Sigstore bundle of the GitHub artifact attestation (SLSA build provenance) |
+
+The Homebrew formula **keeps** pointing at GitHub's auto-generated archive (`https://github.com/qveys/tm-exclusions/archive/refs/tags/vX.Y.Z.tar.gz`). That file is produced by GitHub from the tag and is a different byte stream from the `git archive` asset, so their checksums must not be mixed up.
+
+How to verify a download is documented in [`SECURITY.md`](../SECURITY.md#verifying-a-release). `make release` and `make tag` stay the same: after this change, the next `make tag` is enough for a new release to get the attested assets. To backfill recent already-published tags (OpenSSF Scorecard looks at the last five releases), re-run the Release workflow on each tag as described above. Those backfill runs do not roll the Homebrew formula back to an older version.
 
 ## Release cadence and automation
 

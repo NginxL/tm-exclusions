@@ -15,6 +15,7 @@
   <img src="https://img.shields.io/badge/bash-3.2%2B-green?style=flat-square&logo=gnubash&logoColor=white" alt="Bash 3.2+"/>
   <img src="https://img.shields.io/badge/macOS-compatible-black?style=flat-square&logo=apple&logoColor=white" alt="macOS"/>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/qveys/tm-exclusions?style=flat-square" alt="License"/></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/qveys/tm-exclusions"><img src="https://api.scorecard.dev/projects/github.com/qveys/tm-exclusions/badge" alt="OpenSSF Scorecard"/></a>
 </p>
 
 <details open>
@@ -109,6 +110,7 @@ precision (`≥ 1.0M (partial, unmeasured paths: 1)`). The per-path size column
 truncates a partial figure the same way instead of rounding it. They show `unknown` when no
 figure was available. For an incomplete parent, the lower bound uses the larger
 of its own figure and the sum of its disjoint descendant figures. The three disk-size lines (sums of the `du -sk` sizes already measured while each path was processed, shown as KB/MB/GB, nested paths counted once):
+
 - **Excluded on disk (total)**: the paths that are really excluded — already excluded before the run plus those added by it. With `--dry-run` and `--report-only` nothing is added, so it counts only the already excluded paths.
 - **New this run**: the paths this run newly excludes (the figure formerly labelled "Space excluded"). With `--dry-run` it reads "Space that would be excluded (simulated)", with `--report-only` "Space needing exclusion".
 - **Under blocked or failed rules (upper bound)**: the paths whose exclusion was blocked (privileges) or failed. They are **not** excluded, so they are kept apart from the total above. It is an upper bound: a blocked rule can cover children that are already excluded (for example `CoreSimulator`), whose size is then counted here too. The line only appears when such a path was met. A path whose Time Machine status could not be read is not measured.
@@ -195,7 +197,6 @@ tm-exclusions --tmux --dry-run
 | 🔄 | **Idempotent** | Safe to re-run — skips already-excluded paths |
 | 🐚 | **Bash 3.2** | Works with macOS stock shell — no dependencies |
 
-
 ---
 
 ## 🚀 Quick Start
@@ -268,7 +269,7 @@ Config files are loaded, merged, then applied via a dual `tmutil` strategy (attr
 
 ## 📋 Usage
 
-```
+```text
 Usage: tm_exclusions.sh [OPTIONS]
 
 Run modes:
@@ -314,7 +315,7 @@ An installed copy prints the plain version.
 
 The script loads two config files in order:
 
-```
+```text
 1️⃣  config/default.conf              ← Built-in rules (shipped)
 2️⃣  ~/.config/tm_exclusions/custom.conf  ← Your additions (auto-created)
 ```
@@ -587,9 +588,9 @@ launchctl load ~/Library/LaunchAgents/com.tm-exclusions.weekly.plist
 |---|---|
 | `TM_EXCLUSIONS_DEFAULT_CONF` | Override the required default rules file. A missing or unreadable catalog stops the run. An empty file is valid. |
 | `TM_EXCLUSIONS_EXTRA_CONF` | Load an additional config file after default + custom (opt-in cloud-sync prunes, see [Power users](#power-users-cloud-sync-prune-opt-in)) |
-| `TM_EXCLUSIONS_REPORT` | Override report output path (overrides `setting|report_path`) |
-| `TM_EXCLUSIONS_REPORT_DESKTOP=1` | Also write a report copy to `~/Desktop` (opt-in; equivalent to `--desktop-report`; overrides `setting|desktop_report`) |
-| `TM_EXCLUSIONS_SKIP_INVENTORY=1` | Skip the inventory block (installed apps with sizes, Homebrew, PATH and its CLI tools survey) even when `--inventory` or `setting|inventory|true` asks for it. The inventory is off by default |
+| `TM_EXCLUSIONS_REPORT` | Override report output path (overrides `setting\|report_path`) |
+| `TM_EXCLUSIONS_REPORT_DESKTOP=1` | Also write a report copy to `~/Desktop` (opt-in; equivalent to `--desktop-report`; overrides `setting\|desktop_report`) |
+| `TM_EXCLUSIONS_SKIP_INVENTORY=1` | Skip the inventory block (installed apps with sizes, Homebrew, PATH and its CLI tools survey) even when `--inventory` or `setting\|inventory\|true` asks for it. The inventory is off by default |
 | `TM_EXCLUSIONS_SYSTEM_PATHS` | Colon-separated PATH directories treated as system (count only) in the PATH tools survey; default `/bin:/sbin:/usr/bin:/usr/sbin` |
 | `TM_EXCLUSIONS_SKIP_DU=1` | Skip the per-path `du` size column and the disk-usage section in the report |
 | `TM_EXCLUSIONS_DEBUG_FIFO` | Mirror `log_info` output to FD 5 |
@@ -655,6 +656,18 @@ make tag VERSION=1.1.0
 > Tags must be GPG-signed (enforced by the `tag` ruleset). Set `user.signingkey` in your git config first.
 
 CI handles the rest: creates GitHub release, computes tarball SHA256, and updates the [Homebrew formula](https://github.com/qveys/homebrew-tools).
+
+---
+
+## 📚 Documentation
+
+- [Contributing](CONTRIBUTING.md) — how to build, test, and submit changes
+- [Maintainers](MAINTAINERS.md) — project members, roles, and access to sensitive resources
+- [Dependencies](docs/DEPENDENCIES.md) — how runtime and CI dependencies are selected, obtained, and tracked
+- [Architecture](docs/ARCHITECTURE.md) — control flow, config, and `tmutil` behaviour
+- [Threat model](docs/THREAT_MODEL.md) — security assessment
+- [Security policy](SECURITY.md) — how to report a vulnerability
+- [Code of conduct](CODE_OF_CONDUCT.md)
 
 ---
 

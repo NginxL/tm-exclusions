@@ -7,8 +7,9 @@
 #   3. Local formula existence check — exits 1 with an error message when the file is absent
 #   4. Formula copy step — `install -m 644` fully replaces the tap formula with the repo copy
 #   5. sed patches — url / sha256 / version lines are rewritten correctly after the copy
-#   6. HOMEBREW_TOKEN guard — a missing token fails the step (exit 1 + ::error::),
-#      asserted both on a copy of the snippet and on release.yml itself
+#   6. Tap App token guard — a missing Housekeeper token fails the step
+#      (exit 1 + ::error::), asserted both on a copy of the snippet and on
+#      release.yml itself. There is no PAT fallback.
 #   7. Regression — a stale install stanza in the tap is overwritten by the full copy
 #   9. Formula coherence — the real Formula/tm-exclusions.rb has url, sha256 and version
 #      describing the same tarball (a version-only bump by release tooling is a bug)
@@ -417,23 +418,20 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 6. Tap token — the App token comes first, the PAT stays a fallback
+# 6. Tap token — Housekeeper App token only, no PAT fallback
 #
-# The tap was updated with a long-lived PAT. The job now mints a token scoped to
-# qveys/homebrew-tools from the same App, and keeps the PAT only for the case
-# where the App is not installed on the tap. Either way a missing token must
-# fail the run, not skip silently: a green run with an un-bumped tap means
-# `brew install` keeps serving the previous version (how v1.3.0 shipped).
+# The job mints a token scoped to qveys/homebrew-tools from the Housekeeper
+# App. A missing token must fail the run, not skip silently: a green run with
+# an un-bumped tap means `brew install` keeps serving the previous version
+# (how v1.3.0 shipped).
 # ---------------------------------------------------------------------------
 echo ""
-echo "--- Tap token (App first, PAT fallback) ---"
+echo "--- Tap token (Housekeeper App only) ---"
 
 # shellcheck disable=SC2016  # the snippet expands when bash -c runs it
 _guard_snippet='
-    TAP_TOKEN="${APP_TOKEN:-}"
-    if [ -z "${TAP_TOKEN}" ]; then TAP_TOKEN="${HOMEBREW_TOKEN:-}"; fi
     if [ -z "${TAP_TOKEN:-}" ]; then
-        echo "::error::No tap token: HOMEBREW_TOKEN (or RELEASE_TOKEN) is not set and the App token step failed — the tap was NOT updated for ${TAG}."
+        echo "::error::No tap App token: the Housekeeper App could not mint a token for qveys/homebrew-tools — the tap was NOT updated for ${TAG}."
         exit 1
     fi
     echo "tap token: ${TAP_TOKEN}"
@@ -441,7 +439,7 @@ _guard_snippet='
 
 TESTS_RUN=$((TESTS_RUN + 1))
 _rc=0
-_out="$(TAG=v9.9.9 APP_TOKEN="" HOMEBREW_TOKEN="" bash -c "$_guard_snippet" 2>&1)" || _rc=$?
+_out="$(TAG=v9.9.9 TAP_TOKEN="" bash -c "$_guard_snippet" 2>&1)" || _rc=$?
 if [[ "$_rc" -eq 1 ]]; then
     TESTS_PASSED=$((TESTS_PASSED + 1))
     printf "%b  PASS%b No token at all fails the step (exit 1)\n" "$GREEN" "$NC"
@@ -451,7 +449,7 @@ else
 fi
 
 TESTS_RUN=$((TESTS_RUN + 1))
-if grep -q "::error::" <<<"$_out" && grep -q "HOMEBREW_TOKEN" <<<"$_out" && grep -q "v9.9.9" <<<"$_out"; then
+if grep -q "::error::" <<<"$_out" && grep -q "Housekeeper App" <<<"$_out" && grep -q "v9.9.9" <<<"$_out"; then
     TESTS_PASSED=$((TESTS_PASSED + 1))
     printf "%b  PASS%b Missing token emits an ::error:: annotation naming the tag\n" "$GREEN" "$NC"
 else
@@ -461,24 +459,24 @@ fi
 
 TESTS_RUN=$((TESTS_RUN + 1))
 _rc_app=0
-_out_app="$(TAG=v9.9.9 APP_TOKEN="app_tok" HOMEBREW_TOKEN="" bash -c "$_guard_snippet" 2>&1)" || _rc_app=$?
+_out_app="$(TAG=v9.9.9 TAP_TOKEN="app_tok" bash -c "$_guard_snippet" 2>&1)" || _rc_app=$?
 if [[ "$_rc_app" -eq 0 ]] && grep -q "tap token: app_tok" <<<"$_out_app"; then
     TESTS_PASSED=$((TESTS_PASSED + 1))
-    printf "%b  PASS%b The App token alone updates the tap (no PAT needed)\n" "$GREEN" "$NC"
+    printf "%b  PASS%b The App token updates the tap\n" "$GREEN" "$NC"
 else
     TESTS_FAILED=$((TESTS_FAILED + 1))
-    printf "%b  FAIL%b The App token alone updates the tap (output: '%s')\n" "$RED" "$NC" "$_out_app"
+    printf "%b  FAIL%b The App token updates the tap (output: '%s')\n" "$RED" "$NC" "$_out_app"
 fi
 
 TESTS_RUN=$((TESTS_RUN + 1))
 _rc_pat=0
-_out_pat="$(TAG=v9.9.9 APP_TOKEN="" HOMEBREW_TOKEN="pat_tok" bash -c "$_guard_snippet" 2>&1)" || _rc_pat=$?
-if [[ "$_rc_pat" -eq 0 ]] && grep -q "tap token: pat_tok" <<<"$_out_pat"; then
+_out_pat="$(TAG=v9.9.9 TAP_TOKEN="" HOMEBREW_TOKEN="pat_tok" bash -c "$_guard_snippet" 2>&1)" || _rc_pat=$?
+if [[ "$_rc_pat" -eq 1 ]] && ! grep -q "pat_tok" <<<"$_out_pat"; then
     TESTS_PASSED=$((TESTS_PASSED + 1))
-    printf "%b  PASS%b The PAT still works as a fallback\n" "$GREEN" "$NC"
+    printf "%b  PASS%b A leftover PAT is ignored and the step still fails\n" "$GREEN" "$NC"
 else
     TESTS_FAILED=$((TESTS_FAILED + 1))
-    printf "%b  FAIL%b The PAT still works as a fallback (output: '%s')\n" "$RED" "$NC" "$_out_pat"
+    printf "%b  FAIL%b A leftover PAT is ignored and the step still fails (rc=%d output: '%s')\n" "$RED" "$NC" "$_rc_pat" "$_out_pat"
 fi
 
 # The snippets above are copies; assert the real workflow still matches them, so the
@@ -499,15 +497,103 @@ fi
 
 TESTS_RUN=$((TESTS_RUN + 1))
 _uses_tap_token=0
-grep -qF "x-access-token:\${TAP_TOKEN}" "$WORKFLOW" && _uses_tap_token=1
+# shellcheck disable=SC2016  # look for the literal ${TAP_TOKEN} in the workflow
+grep -qF 'x-access-token:${TAP_TOKEN}' "$WORKFLOW" && _uses_tap_token=1
 if grep -q 'permission-contents: write' "$WORKFLOW" &&
     grep -q 'repositories: homebrew-tools' "$WORKFLOW" &&
+    grep -qF 'vars.HOUSEKEEPER_CLIENT_ID' "$WORKFLOW" &&
+    grep -qF 'Iv23lit6RUopXahrI5WB' "$WORKFLOW" &&
     [[ "$_uses_tap_token" -eq 1 ]]; then
     TESTS_PASSED=$((TESTS_PASSED + 1))
     printf "%b  PASS%b release.yml mints a tap-scoped App token and clones with it\n" "$GREEN" "$NC"
 else
     TESTS_FAILED=$((TESTS_FAILED + 1))
     printf "%b  FAIL%b release.yml mints a tap-scoped App token and clones with it\n" "$RED" "$NC"
+fi
+
+TESTS_RUN=$((TESTS_RUN + 1))
+# The tap-token step must not ignore a minting failure, and must not mention a PAT.
+_tap_step="$(awk '
+    /^      - name: Generate tap App Token$/ { step = 1 }
+    step && /^      - / && !/^      - name: Generate tap App Token$/ { exit }
+    step { print }
+' "$WORKFLOW")"
+if [[ -n "$_tap_step" ]] &&
+    ! grep -q "continue-on-error" <<<"$_tap_step" &&
+    ! grep -q "HOMEBREW_TOKEN\|RELEASE_TOKEN\|app-id:" "$WORKFLOW" &&
+    grep -q "Iv23lit6RUopXahrI5WB" <<<"$_tap_step"; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    printf "%b  PASS%b release.yml has no PAT fallback and no continue-on-error on the tap token step\n" "$GREEN" "$NC"
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+    printf "%b  FAIL%b release.yml has no PAT fallback and no continue-on-error on the tap token step\n" "$RED" "$NC"
+fi
+
+# A backfill of an older tag must not roll the Homebrew formula backwards.
+cat > "$WORK/skip-older.sh" <<'SKIP'
+current="$(sed -n 's/^  version "\(.*\)"/\1/p' "$1" | head -n1)"
+if [ -n "$current" ]; then
+    newest="$(printf '%s\n' "$current" "$VERSION" | sort -V | tail -n1)"
+    if [ "$VERSION" != "$newest" ]; then
+        echo "Skipping tap update: ${TAG} is older than the formula already on the tap (v${current})."
+        exit 0
+    fi
+fi
+echo "would update"
+SKIP
+printf '%s\n' '  version "1.4.1"' > "$WORK/tap-version.rb"
+
+TESTS_RUN=$((TESTS_RUN + 1))
+_rc_old=0
+_out_old="$(TAG=v1.3.0 VERSION=1.3.0 bash "$WORK/skip-older.sh" "$WORK/tap-version.rb")" || _rc_old=$?
+if [[ "$_rc_old" -eq 0 ]] && grep -q "Skipping tap update: v1.3.0" <<<"$_out_old" && ! grep -q "would update" <<<"$_out_old"; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    printf "%b  PASS%b An older tag skips the tap update\n" "$GREEN" "$NC"
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+    printf "%b  FAIL%b An older tag skips the tap update (rc=%d output: '%s')\n" "$RED" "$NC" "$_rc_old" "$_out_old"
+fi
+
+TESTS_RUN=$((TESTS_RUN + 1))
+_rc_cur=0
+_out_cur="$(TAG=v1.4.1 VERSION=1.4.1 bash "$WORK/skip-older.sh" "$WORK/tap-version.rb")" || _rc_cur=$?
+if [[ "$_rc_cur" -eq 0 ]] && grep -q "would update" <<<"$_out_cur"; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    printf "%b  PASS%b The current tag still updates the tap\n" "$GREEN" "$NC"
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+    printf "%b  FAIL%b The current tag still updates the tap (rc=%d output: '%s')\n" "$RED" "$NC" "$_rc_cur" "$_out_cur"
+fi
+
+TESTS_RUN=$((TESTS_RUN + 1))
+_rc_new=0
+_out_new="$(TAG=v1.5.0 VERSION=1.5.0 bash "$WORK/skip-older.sh" "$WORK/tap-version.rb")" || _rc_new=$?
+if [[ "$_rc_new" -eq 0 ]] && grep -q "would update" <<<"$_out_new"; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    printf "%b  PASS%b A newer tag still updates the tap\n" "$GREEN" "$NC"
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+    printf "%b  FAIL%b A newer tag still updates the tap (rc=%d output: '%s')\n" "$RED" "$NC" "$_rc_new" "$_out_new"
+fi
+
+TESTS_RUN=$((TESTS_RUN + 1))
+if grep -q "Skipping tap update" "$WORKFLOW" && grep -q "sort -V" "$WORKFLOW"; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    printf "%b  PASS%b release.yml skips a tap update when the tag is older\n" "$GREEN" "$NC"
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+    printf "%b  FAIL%b release.yml skips a tap update when the tag is older\n" "$RED" "$NC"
+fi
+
+TESTS_RUN=$((TESTS_RUN + 1))
+_skip_line="$(grep -n "Skipping tap update" "$WORKFLOW" | head -1 | cut -d: -f1)"
+_formula_line="$(grep -n "test -f Formula/tm-exclusions.rb" "$WORKFLOW" | head -1 | cut -d: -f1)"
+if [[ -n "$_skip_line" && -n "$_formula_line" && "$_skip_line" -lt "$_formula_line" ]]; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+    printf "%b  PASS%b the repo formula is checked only after the tap version skip\n" "$GREEN" "$NC"
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+    printf "%b  FAIL%b the repo formula is checked only after the tap version skip (skip=%s formula=%s)\n" "$RED" "$NC" "$_skip_line" "$_formula_line"
 fi
 
 # ---------------------------------------------------------------------------
@@ -709,8 +795,12 @@ for operation in edit create; do
     for notes in true false; do
         view_status=0
         [[ "$operation" = edit ]] || view_status=1
-        expected=(release "$operation" v1.2.3 --title "tm-exclusions v1.2.3")
-        if [[ "$notes" = true ]]; then
+        expected=(release "$operation" v1.2.3)
+        if [[ "$operation" = create ]]; then
+            expected+=(--draft)
+        fi
+        expected+=(--title "tm-exclusions v1.2.3")
+        if [[ "$operation" = create && "$notes" = true ]]; then
             expected+=(--notes-file release_notes.md)
         elif [[ "$operation" = create ]]; then
             expected+=(--generate-notes)
@@ -720,6 +810,83 @@ for operation in edit create; do
         assert_eq "$(printf '<%s>\n' "${expected[@]}")" "$actual" "release $operation with changelog notes=$notes"
     done
 done
+
+# ---------------------------------------------------------------------------
+# 10. Dispatch input validation — reject a bad tag before checkout uses it.
+# ---------------------------------------------------------------------------
+echo ""
+echo "--- Dispatch tag validation (release.yml) ---"
+
+# The validate step must appear in the file before the checkout step that
+# uses inputs.tag as ref.
+_validate_line="$(grep -n "name: Validate dispatch tag" "$WORKFLOW" | head -1 | cut -d: -f1)"
+_checkout_line="$(grep -n "uses: actions/checkout@" "$WORKFLOW" | head -1 | cut -d: -f1)"
+assert_true "Validate dispatch tag is present in release.yml" \
+    test -n "$_validate_line"
+assert_true "Validate dispatch tag runs before checkout" \
+    test "$_validate_line" -lt "$_checkout_line"
+assert_true "the tag is passed through env, not inlined in run:" \
+    grep -q "INPUT_TAG: \${{ inputs.tag }}" "$WORKFLOW"
+
+awk '
+    /^      - name: Validate dispatch tag$/ { step = 1; next }
+    step && /^        run: \|$/ { body = 1; next }
+    body && /^      - / { exit }
+    body { sub(/^          /, ""); print }
+' "$WORKFLOW" > "$WORK/validate-tag.sh"
+assert_true "the validate-tag step can be extracted from release.yml" \
+    test -s "$WORK/validate-tag.sh"
+
+_run_validate() {
+    local tag="$1"
+    local rc=0
+    INPUT_TAG="$tag" bash -e "$WORK/validate-tag.sh" >/dev/null 2>&1 || rc=$?
+    printf '%s' "$rc"
+}
+
+assert_eq 0 "$(_run_validate v1.4.1)" "v1.4.1 is accepted"
+assert_eq 0 "$(_run_validate v10.20.30)" "v10.20.30 is accepted"
+assert_eq 1 "$(_run_validate 1.4.1)" "a tag without v is rejected"
+assert_eq 1 "$(_run_validate v1.4)" "an incomplete semver is rejected"
+assert_eq 1 "$(_run_validate 'v1.4.1-rc.1')" "a pre-release suffix is rejected"
+assert_eq 1 "$(_run_validate 'v1.4.1;echo pwned')" "a tag with a shell metacharacter is rejected"
+assert_eq 1 "$(_run_validate $'v1.4.1\ninvalid')" "a multiline tag is rejected"
+assert_eq 1 "$(_run_validate '')" "an empty tag is rejected"
+
+echo ""
+echo "--- Dispatch input validation (auto-patch.yml) ---"
+
+_AUTOPATCH="${SCRIPT_DIR}/.github/workflows/auto-patch.yml"
+awk '
+    /^      - name: Validate dispatch inputs$/ { step = 1; next }
+    step && /^        run: \|$/ { body = 1; next }
+    body && /^      - / { exit }
+    body { sub(/^          /, ""); print }
+' "$_AUTOPATCH" > "$WORK/validate-auto-patch.sh"
+assert_true "the auto-patch validate step can be extracted" \
+    test -s "$WORK/validate-auto-patch.sh"
+_ap_validate_line="$(grep -n "name: Validate dispatch inputs" "$_AUTOPATCH" | head -1 | cut -d: -f1)"
+_ap_checkout_line="$(grep -n "uses: actions/checkout@" "$_AUTOPATCH" | head -1 | cut -d: -f1)"
+assert_true "auto-patch validate step is present" \
+    test -n "$_ap_validate_line"
+assert_true "auto-patch validates inputs before checkout" \
+    test "$_ap_validate_line" -lt "$_ap_checkout_line"
+
+_run_auto_patch() {
+    local threshold="$1"
+    local dry="$2"
+    local rc=0
+    AUTO_PATCH_THRESHOLD="$threshold" DRY_RUN="$dry" \
+        bash -e "$WORK/validate-auto-patch.sh" >/dev/null 2>&1 || rc=$?
+    printf '%s' "$rc"
+}
+
+assert_eq 0 "$(_run_auto_patch 5 true)" "threshold 5 / dry_run true is accepted"
+assert_eq 0 "$(_run_auto_patch 1 false)" "threshold 1 / dry_run false is accepted"
+assert_eq 1 "$(_run_auto_patch 0 true)" "threshold 0 is rejected"
+assert_eq 1 "$(_run_auto_patch $'5\ninvalid' true)" "a multiline threshold is rejected"
+assert_eq 1 "$(_run_auto_patch '' true)" "an empty threshold is rejected"
+assert_eq 1 "$(_run_auto_patch 5 maybe)" "an invalid dry_run is rejected"
 
 # ---------------------------------------------------------------------------
 # 10. Signed release commit — `make release` publishes a signed commit
@@ -740,5 +907,81 @@ assert_true "make release: the release commit is signed (-S)" \
 assert_true "make release: a missing signing key stops the target before the bump" \
     grep -q 'the release commit must be signed' "$REPO_MAKEFILE"
 
+# ---------------------------------------------------------------------------
+# 11. Attested release assets — provenance is attached without changing
+#     the Homebrew tarball URL (GitHub's auto tag archive).
+# ---------------------------------------------------------------------------
+echo ""
+echo "--- Attested release assets (release.yml) ---"
+
+assert_true "release.yml requests id-token: write for Sigstore" \
+    grep -q "id-token: write" "$WORKFLOW"
+assert_true "release.yml requests attestations: write" \
+    grep -q "attestations: write" "$WORKFLOW"
+assert_true "attest-build-provenance is pinned to v4.2.2 by full SHA" \
+    grep -qF "uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2" "$WORKFLOW"
+# shellcheck disable=SC2016
+assert_true "Homebrew SHA256 is still computed from archive/refs/tags" \
+    grep -qF 'URL="https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz"' "$WORKFLOW"
+# shellcheck disable=SC2016
+assert_true "the Sigstore bundle is uploaded as *.intoto.jsonl" \
+    grep -qF 'BUNDLE_ASSET="${ARCHIVE}.intoto.jsonl"' "$WORKFLOW"
+assert_true "new releases are created as drafts" \
+    grep -qF -- '--draft --title' "$WORKFLOW"
+# shellcheck disable=SC2016
+assert_true "the release is published only after the attested assets are uploaded" \
+    bash -c 'awk "
+        /^          gh release upload / { upload = NR }
+        /^          gh release edit .*--draft=false/ { publish = NR }
+        END { exit !(upload && publish > upload) }
+    " "$1"' _ "$WORKFLOW"
+
+awk '
+    /^      - name: Build signed release assets$/ { step = 1; next }
+    step && /^        run: \|$/ { body = 1; next }
+    body && /^      - / { exit }
+    body { sub(/^          /, ""); print }
+' "$WORKFLOW" > "$WORK/build-assets.sh"
+assert_true "the build-assets step can be extracted from release.yml" \
+    test -s "$WORK/build-assets.sh"
+assert_true "the build-assets step enables pipefail before git archive" \
+    grep -q "set -euo pipefail" "$WORK/build-assets.sh"
+
+_assets_out="${WORK}/assets-output"
+: > "$_assets_out"
+_assets_dir="${WORK}/assets-run"
+mkdir -p "$_assets_dir"
+# Build an isolated git fixture so this test does not depend on a .git
+# directory in the tree under test (add-category.sh runs make check on a
+# source-only copy, and linked worktrees have a .git file, not a directory).
+_fixture="${WORK}/archive-fixture"
+mkdir -p "$_fixture"
+printf '%s\n' '#!/bin/bash' 'echo tm-exclusions' > "$_fixture/tm_exclusions.sh"
+git -C "$_fixture" init -q
+git -C "$_fixture" config user.name "tm-exclusions-test"
+git -C "$_fixture" config user.email "test@example.com"
+git -C "$_fixture" add tm_exclusions.sh
+git -C "$_fixture" commit -q --no-gpg-sign -m "fixture"
+_build_rc=0
+_build_out="$(
+    cd "$_assets_dir" || exit 1
+    GIT_DIR="${_fixture}/.git" \
+    TAG=v0.0.0-test \
+    GITHUB_OUTPUT="$_assets_out" \
+    bash -e "$WORK/build-assets.sh" 2>&1
+)" || _build_rc=$?
+assert_eq 0 "$_build_rc" "extracted build-assets script exits 0 (output: ${_build_out})"
+assert_true "build-assets writes archive= to GITHUB_OUTPUT" \
+    grep -q "^archive=tm-exclusions-v0.0.0-test.tar.gz$" "$_assets_out"
+assert_true "the deterministic tarball was created" \
+    test -s "${_assets_dir}/tm-exclusions-v0.0.0-test.tar.gz"
+assert_true "SHA256SUMS names the tarball" \
+    grep -q "  tm-exclusions-v0.0.0-test.tar.gz$" "${_assets_dir}/SHA256SUMS"
+# shellcheck disable=SC2016  # $1 is a bash -c positional, not a test-script expansion
+assert_true "the archive contains the CLI under the tag prefix" \
+    bash -c 'tar -tzf "$1" | grep -q "^tm-exclusions-v0.0.0-test/tm_exclusions.sh$"' _ "${_assets_dir}/tm-exclusions-v0.0.0-test.tar.gz"
+# shellcheck disable=SC2016
+assert_true "SHA256SUMS verifies the tarball" \
+    bash -c 'cd "$1" || exit 1; if command -v sha256sum >/dev/null 2>&1; then sha256sum -c SHA256SUMS --strict; else shasum -a 256 -c SHA256SUMS; fi' _ "$_assets_dir"
 
 test_summary

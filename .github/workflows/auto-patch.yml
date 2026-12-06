@@ -25,19 +25,39 @@ concurrency:
   group: auto-patch
   cancel-in-progress: false
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   check-auto-patch:
-    runs-on: [self-hosted, linux, hostinger]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
+      # Validate hand-typed dispatch inputs before they are used (OSPS-BR-01.04).
+      # Values are only read from env, never interpolated into the shell script.
+      - name: Validate dispatch inputs
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          AUTO_PATCH_THRESHOLD: ${{ inputs.threshold }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          # Match the entire value (Bash =~), so a newline cannot smuggle a valid line past grep.
+          threshold_re='^[1-9][0-9]*$'
+          if [[ ! "$AUTO_PATCH_THRESHOLD" =~ $threshold_re ]]; then
+            echo "::error::threshold must be a positive integer"
+            exit 1
+          fi
+          if [ "$DRY_RUN" != "true" ] && [ "$DRY_RUN" != "false" ]; then
+            echo "::error::dry_run must be true or false"
+            exit 1
+          fi
+
       - name: Generate Housekeeper App Token
         id: app-token
         if: ${{ env.HAS_APP_KEY != '' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ secrets.HOUSEKEEPER_APP_ID || '4537342' }}
+          client-id: ${{ vars.HOUSEKEEPER_CLIENT_ID || 'Iv23lit6RUopXahrI5WB' }}
           private-key: ${{ secrets.HOUSEKEEPER_PRIVATE_KEY }}
           permission-contents: write
         env:
@@ -52,9 +72,10 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
           AUTO_PATCH_THRESHOLD: ${{ inputs.threshold || '5' }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           EXTRA_ARGS=""
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
+          if [ "${DRY_RUN}" = "true" ]; then
             EXTRA_ARGS="--dry-run"
           fi
           bash scripts/check-auto-patch.sh $EXTRA_ARGS

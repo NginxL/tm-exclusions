@@ -18,7 +18,11 @@ APPS_TEST_DIR="$(
 # shellcheck source=tests/test_helpers.sh
 source "${APPS_TEST_DIR}/test_helpers.sh"
 
-TEST_DIR="$(mktemp -d)"
+# Inventory lines include these full paths. Assertions that a size like
+# 0B or 7M is absent must match the size column only (see below). The
+# directory name always contains both tokens so a path-only match cannot
+# pass silently (that false failure was seen on GitHub-hosted runners).
+TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tm-apps-inv-0B-7M.XXXXXX")"
 trap 'rm -rf "$TEST_DIR"' EXIT
 export HOME="$TEST_DIR/home"
 export LANG=C LC_ALL=C
@@ -154,8 +158,8 @@ list_lines() {
 du_arg_count() { tr -cd '\0' < "$DU_ARGS" | wc -c | tr -d '[:space:]'; }
 
 # True when the fake du received exactly this path as one argument (called
-# through assert_true, which shellcheck cannot follow).
-# shellcheck disable=SC2329
+# through assert_true, which ShellCheck cannot follow).
+# shellcheck disable=SC2317,SC2329 # invoked indirectly via assert_true
 du_got_arg() {
     local want="$1" a
     while IFS= read -r -d '' a; do
@@ -250,7 +254,8 @@ assert_true "app inside a link folder is listed with its size" \
     grep -qxF "$(printf '  42M\t%s' "$SYS/Linked Folder/Inside.app")" <<EOF
 $inv
 EOF
-assert_true "no entry is sized 0B" not grep -q "0B" <<EOF
+# Size column only (`  SIZE<TAB>path`): a bare "0B" also matches a mktemp path.
+assert_true "no entry is sized 0B" not grep -q $'^  0B\t' <<EOF
 $inv
 EOF
 assert_true "newline-named bundle: one line, escaped name, right size" \
@@ -271,7 +276,7 @@ assert_true "bundle with a partial du total shows -, not the partial size" \
     grep -qxF "$(printf '  -\t%s' "$PART/Partial Denied.app")" <<EOF
 $inv_part
 EOF
-assert_true "partial total is never displayed" not grep -q "7M" <<EOF
+assert_true "partial total is never displayed" not grep -q $'^  7M\t' <<EOF
 $inv_part
 EOF
 assert_true "clean bundle keeps its size after the fallback" \
